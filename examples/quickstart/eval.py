@@ -2,9 +2,11 @@
 
     evalbar run examples/quickstart/eval.py
 
+EVALBAR_MOCK_DELAY=2 makes each mock call take 2 seconds, to try out --workers and --cache.
 Swap `mock_response=...` out and set a real `model` to evaluate a live pipeline.
 """
 
+import os
 from pathlib import Path
 
 from evalbar import Eval, completion, load_dataset, traced_tool
@@ -25,6 +27,7 @@ def answer(question: dict) -> dict:
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": f"Using this fact: {fact}. What is the capital of {country}?"}],
         mock_response=f"The capital of {country} is {fact}." if fact else "I don't know.",
+        mock_delay=float(os.environ.get("EVALBAR_MOCK_DELAY", "0")),
     )
     text = reply.choices[0].message.content
     return {"answer": text, "city": fact or ""}
