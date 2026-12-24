@@ -1,5 +1,6 @@
 """evalbar: run an LLM pipeline over test cases, trace tokens/latency/cost, and score it."""
 
+from .cache import ResponseCache
 from .dataset import Case, DatasetError, load_dataset
 from .diff import RunDiff, check_gates, diff_runs
 from .llm import completion
@@ -13,6 +14,7 @@ __all__ = [
     "CaseResult",
     "DatasetError",
     "Eval",
+    "ResponseCache",
     "RunDiff",
     "RunResult",
     "Score",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,7 +12,10 @@ from rich.console import Console, Group
 from rich.table import Table
 from rich.text import Text
 
-from .runner import RunResult
+from .runner import CaseResult, RunResult
+from .trace import LLMCall
+
+_MAX_IDS = 10
 
 
 @dataclass(frozen=True)
@@ -36,9 +40,13 @@ class Summary:
     prompt_tokens: int
     completion_tokens: int
     cost_usd: float
+    cost_per_case: float  # full price: cached calls included, so a cached run is not reported as free
     n_unpriced_cases: int
     judge_calls: int
     judge_cost_usd: float
+    cached_calls: int  # the counts, tokens and costs above cover live calls only
+    saved_tokens: int
+    saved_cost_usd: float
     latency_p50_s: float
     latency_p95_s: float
     llm_latency_p50_s: float
@@ -46,6 +54,11 @@ class Summary:
 
 
 def summarize(run: RunResult) -> Summary:
+    pipeline_calls = [call for case in run.cases for call in case.trace.pipeline_calls]
+    judge_calls = [call for case in run.cases for call in case.trace.judge_calls]
+    live = [call for call in pipeline_calls if not call.cached]
+    live_judge = [call for call in judge_calls if not call.cached]
+    cached = [call for call in pipeline_calls + judge_calls if call.cached]
     scorers = {}
     for name in run.scorer_names:
         scores = [score for case in run.cases for score in case.scores if score.name == name]
@@ -55,28 +68,44 @@ def summarize(run: RunResult) -> Summary:
             mean=sum(score.value for score in scores) / len(scores) if scores else 0.0,
         )
     latencies = sorted(case.latency_s for case in run.cases)
-    # Time spent inside model calls only: excludes rate-limit waits and local work.
-    llm_latencies = sorted(case.trace.llm_latency_s for case in run.cases if case.trace.pipeline_calls)
+    llm_latencies = live_llm_latencies(run.cases)
     return Summary(
         name=run.name,
         n_cases=len(run.cases),
         n_errors=sum(case.error is not None for case in run.cases),
         scorers=scorers,
-        llm_calls=sum(len(case.trace.pipeline_calls) for case in run.cases),
+        llm_calls=len(live),
         retries=sum(case.retries for case in run.cases),
-        prompt_tokens=sum(case.trace.prompt_tokens for case in run.cases),
-        completion_tokens=sum(case.trace.completion_tokens for case in run.cases),
-        cost_usd=sum(call.cost_usd or 0.0 for case in run.cases for call in case.trace.pipeline_calls),
+        prompt_tokens=sum(call.prompt_tokens for call in live),
+        completion_tokens=sum(call.completion_tokens for call in live),
+        cost_usd=_known_cost(live),
+        cost_per_case=_known_cost(pipeline_calls) / (len(run.cases) or 1),
         n_unpriced_cases=sum(
             1 for case in run.cases if case.trace.pipeline_calls and case.trace.cost_usd is None
         ),
-        judge_calls=sum(len(case.trace.judge_calls) for case in run.cases),
-        judge_cost_usd=sum(call.cost_usd or 0.0 for case in run.cases for call in case.trace.judge_calls),
+        judge_calls=len(live_judge),
+        judge_cost_usd=_known_cost(live_judge),
+        cached_calls=len(cached),
+        saved_tokens=sum(call.prompt_tokens + call.completion_tokens for call in cached),
+        saved_cost_usd=_known_cost(cached),
         latency_p50_s=percentile(latencies, 0.50),
         latency_p95_s=percentile(latencies, 0.95),
         llm_latency_p50_s=percentile(llm_latencies, 0.50),
         llm_latency_p95_s=percentile(llm_latencies, 0.95),
     )
+
+
+def live_llm_latencies(cases: Iterable[CaseResult]) -> list[float]:
+    """Sorted time each case spent inside model calls: no rate-limit waits, no local work.
+
+    Cases with a cached call are left out, because reading a file says nothing about the model's speed.
+    """
+    return sorted(case.trace.llm_latency_s for case in cases
+                  if case.trace.pipeline_calls and not any(call.cached for call in case.trace.pipeline_calls))
+
+
+def _known_cost(calls: Iterable[LLMCall]) -> float:
+    return sum(call.cost_usd or 0.0 for call in calls)
 
 
 def report_renderable(run: RunResult, max_failures: int = 15) -> Group:
@@ -100,19 +129,24 @@ def report_renderable(run: RunResult, max_failures: int = 15) -> Group:
     usage = Table(title="Usage", title_justify="left")
     usage.add_column("metric")
     usage.add_column("value", justify="right")
-    per_case = summary.n_cases or 1
     usage.add_row("LLM calls", str(summary.llm_calls))
     usage.add_row("retries", str(summary.retries))
     usage.add_row("prompt tokens", f"{summary.prompt_tokens:,}")
     usage.add_row("completion tokens", f"{summary.completion_tokens:,}")
     usage.add_row("cost (list price)", format_cost(summary.cost_usd))
-    usage.add_row("cost per case", format_cost(summary.cost_usd / per_case))
+    usage.add_row("cost per case", format_cost(summary.cost_per_case))
     if summary.judge_calls:
         usage.add_row("judge calls", str(summary.judge_calls))
         usage.add_row("judge cost (not in cost above)", format_cost(summary.judge_cost_usd))
+    if summary.cached_calls:
+        usage.add_row("cached calls", str(summary.cached_calls))
+        usage.add_row("saved by cache", f"{format_cost(summary.saved_cost_usd)}, {summary.saved_tokens:,} tokens")
     usage.add_row("case latency p50 / p95", f"{summary.latency_p50_s:.2f}s / {summary.latency_p95_s:.2f}s")
     usage.add_row("LLM latency p50 / p95", f"{summary.llm_latency_p50_s:.2f}s / {summary.llm_latency_p95_s:.2f}s")
     parts.append(usage)
+    cached_cases = [case.case_id for case in run.cases if case.cached]
+    if cached_cases:
+        parts.append(Text(f"cached cases ({len(cached_cases)}): {format_ids(cached_cases)}", style="dim"))
     if summary.n_unpriced_cases:
         parts.append(Text(f"{summary.n_unpriced_cases} case(s) had no known price; cost excludes them.",
                           style="yellow"))
@@ -162,6 +196,13 @@ def save_run(run: RunResult, path: str | Path) -> Path:
 
 def load_run(path: str | Path) -> RunResult:
     return RunResult.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def format_ids(case_ids: Sequence[str]) -> str:
+    if not case_ids:
+        return "-"
+    shown = ", ".join(case_ids[:_MAX_IDS])
+    return shown if len(case_ids) <= _MAX_IDS else f"{shown} (+{len(case_ids) - _MAX_IDS} more)"
 
 
 def format_cost(usd: float) -> str:

@@ -5,10 +5,12 @@ from __future__ import annotations
 import os
 import random
 import time
+import warnings
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 # Use the price table bundled with the installed LiteLLM instead of fetching the latest one
@@ -17,6 +19,7 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 import litellm  # noqa: E402
 
+from .cache import ResponseCache  # noqa: E402
 from .trace import record_llm_call, record_retry
 
 _MAX_WAIT_S = 60.0
@@ -24,10 +27,12 @@ _MAX_WAIT_S = 60.0
 
 @dataclass(frozen=True)
 class CallSettings:
-    """How completion() behaves while the runner works on one case."""
+    """How completion() behaves while the runner works on one case. Make a new one per case."""
 
     max_retries: int = 0
     sleep: Callable[[float], None] = time.sleep
+    cache: ResponseCache | None = None
+    seen: Counter[str] = field(default_factory=Counter)  # identical requests made so far in this case
 
 
 _settings: ContextVar[CallSettings | None] = ContextVar("evalbar_call_settings", default=None)
@@ -52,10 +57,17 @@ def completion(**kwargs: Any) -> Any:
     Eval.max_retries). Outside a run this is a plain litellm.completion call.
     """
     settings = _settings.get()
-    if settings is None:
-        response, latency_s = _timed_call(kwargs)
+    key = _cache_key(kwargs, settings)
+    started = time.perf_counter()
+    hit = settings.cache.get(key) if key else None
+    if hit:
+        response, cost_usd = hit
+        latency_s = time.perf_counter() - started
     else:
-        response, latency_s = _call_with_retries(kwargs, settings)
+        response, latency_s = _call_with_retries(kwargs, settings) if settings else _timed_call(kwargs)
+        cost_usd = _cost(response)
+        if key:
+            settings.cache.put(key, response, cost_usd)
 
     usage = getattr(response, "usage", None)
     record_llm_call(
@@ -63,9 +75,23 @@ def completion(**kwargs: Any) -> Any:
         prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
         completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
         latency_s=latency_s,
-        cost_usd=_cost(response),
+        cost_usd=cost_usd,
+        cached=hit is not None,
     )
     return response
+
+
+def _cache_key(kwargs: dict[str, Any], settings: CallSettings | None) -> str | None:
+    if settings is None or settings.cache is None or kwargs.get("stream"):
+        return None  # a stream is consumed by the pipeline as it arrives, so there is nothing to store
+    try:
+        request = settings.cache.key(kwargs)
+        # A pipeline that asks the same thing twice (say, to take a vote) wants two answers.
+        settings.seen[request] += 1
+        return settings.cache.key(kwargs, occurrence=settings.seen[request])
+    except TypeError as exc:
+        warnings.warn(f"evalbar: a model call was not cached: {exc}", stacklevel=3)
+        return None
 
 
 def _timed_call(kwargs: dict[str, Any]) -> tuple[Any, float]:

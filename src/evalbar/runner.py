@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
+from .cache import ResponseCache
 from .dataset import Case
 from .llm import CallSettings, call_settings
 from .scorers import Score, ScoreFn, Scorer, as_scorer
@@ -57,6 +58,10 @@ class CaseResult:
     @property
     def retries(self) -> int:
         return self.trace.retries
+
+    @property
+    def cached(self) -> bool:
+        return self.trace.cached
 
     @property
     def failed(self) -> bool:
@@ -134,6 +139,7 @@ def run(
     *,
     limit: int | None = None,
     workers: int = 1,
+    cache: ResponseCache | None = None,
     on_case: Callable[[CaseResult], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
@@ -142,17 +148,22 @@ def run(
 
     With workers > 1, cases run in a thread pool, so the pipeline and scorers must be
     thread-safe. Results keep dataset order; on_case is called on this thread as cases finish.
+    With a cache, model calls it already holds are answered from disk.
     """
     if workers < 1:
         raise ValueError(f"workers must be 1 or more, got {workers}")
     cases = list(evaluation.dataset)[:limit] if limit is not None else list(evaluation.dataset)
     started_at = _now()
-    limiter = _RateLimiter(evaluation.min_interval_s, clock, sleep)
+    limiter = _RateLimiter(evaluation.min_interval_s, clock, sleep if workers == 1 else None)
 
     def run_one(case: Case) -> CaseResult:
-        limiter.wait()
-        with call_settings(CallSettings(max_retries=evaluation.max_retries, sleep=sleep)):
-            return _run_case(evaluation, case)
+        started = limiter.wait()
+        with call_settings(CallSettings(max_retries=evaluation.max_retries, sleep=sleep, cache=cache)):
+            result = _run_case(evaluation, case)
+        calls = result.trace.llm_calls
+        if calls and all(call.cached for call in calls):
+            limiter.give_back(started)
+        return result
 
     report_progress = on_case or (lambda result: None)
     if workers == 1:
@@ -191,20 +202,35 @@ def _run_in_pool(run_one: Callable[[Case], CaseResult], cases: list[Case], worke
 class _RateLimiter:
     """Keep case starts at least interval_s apart, across all workers."""
 
-    def __init__(self, interval_s: float, clock: Callable[[], float], sleep: Callable[[float], None]) -> None:
-        self._interval_s, self._clock, self._sleep = interval_s, clock, sleep
-        self._lock = threading.Lock()
+    def __init__(self, interval_s: float, clock: Callable[[], float],
+                 sleep: Callable[[float], None] | None) -> None:
+        self._interval_s, self._clock = interval_s, clock
+        self._sleep = sleep  # None with parallel workers: they wait on the condition, so give_back() can wake them
+        self._changed = threading.Condition()
         self._last_start: float | None = None
 
-    def wait(self) -> None:
+    def wait(self) -> float | None:
+        """Block until a case may start, and return its start time."""
         if self._interval_s <= 0:
-            return
-        with self._lock:  # held while sleeping, so the other workers queue behind this one
-            if self._last_start is not None:
+            return None
+        with self._changed:
+            while self._last_start is not None:
                 remaining = self._interval_s - (self._clock() - self._last_start)
-                if remaining > 0:
+                if remaining <= 0:
+                    break
+                if self._sleep is not None:
                     self._sleep(remaining)
+                    break
+                self._changed.wait(remaining)
             self._last_start = self._clock()
+            return self._last_start
+
+    def give_back(self, started: float | None) -> None:
+        """The case that started then never reached the provider, so the next one need not wait for it."""
+        with self._changed:
+            if started is not None and started == self._last_start:
+                self._last_start = None
+                self._changed.notify_all()
 
 
 def _run_case(evaluation: Eval, case: Case) -> CaseResult:

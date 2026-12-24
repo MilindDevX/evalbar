@@ -32,6 +32,7 @@ class LLMCall:
     latency_s: float
     cost_usd: float | None
     role: str = "pipeline"
+    cached: bool = False  # answered from the disk cache; tokens and cost are those of the original call
 
 
 @dataclass
@@ -78,6 +79,11 @@ class Trace:
         return [call for call in self.llm_calls if call.role == "judge"]
 
     @property
+    def cached(self) -> bool:
+        """Every pipeline call came from the cache, so running the case cost nothing."""
+        return bool(self.pipeline_calls) and all(call.cached for call in self.pipeline_calls)
+
+    @property
     def prompt_tokens(self) -> int:
         return sum(call.prompt_tokens for call in self.pipeline_calls)
 
@@ -91,7 +97,10 @@ class Trace:
 
     @property
     def cost_usd(self) -> float | None:
-        """Pipeline cost, or None when any call has no known price (unknown is not free)."""
+        """Pipeline cost, or None when any call has no known price (unknown is not free).
+
+        Cached calls count at their original price: this is what the pipeline costs to run.
+        """
         return _total_cost(self.pipeline_calls)
 
     @property
@@ -126,10 +135,11 @@ def current_trace() -> Trace | None:
 
 
 def record_llm_call(*, model: str, prompt_tokens: int, completion_tokens: int, latency_s: float,
-                    cost_usd: float | None) -> None:
+                    cost_usd: float | None, cached: bool = False) -> None:
     trace = _current.get()
     if trace is not None:
-        trace.llm_calls.append(LLMCall(model, prompt_tokens, completion_tokens, latency_s, cost_usd, _role.get()))
+        trace.llm_calls.append(LLMCall(model, prompt_tokens, completion_tokens, latency_s, cost_usd, _role.get(),
+                                       cached))
 
 
 def record_retry() -> None:

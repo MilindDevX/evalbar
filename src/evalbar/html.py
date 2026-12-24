@@ -66,9 +66,8 @@ def render_html(run: RunResult) -> str:
     header = (f"<h1>{_e(run.name)}</h1><div class=\"muted\">{summary.n_cases} cases, {summary.n_errors} errors, "
               f"started {_e(run.started_at)}, finished {_e(run.finished_at)}</div><div class=\"chips\">{chips}</div>")
 
-    per_case = summary.n_cases or 1
     cards = [
-        ("cost (list price)", format_cost(summary.cost_usd), f"{format_cost(summary.cost_usd / per_case)} per case"),
+        ("cost (list price)", format_cost(summary.cost_usd), f"{format_cost(summary.cost_per_case)} per case"),
         ("tokens", f"{summary.prompt_tokens + summary.completion_tokens:,}",
          f"{summary.prompt_tokens:,} prompt / {summary.completion_tokens:,} completion"),
         ("LLM latency p50", f"{summary.llm_latency_p50_s:.2f}s", f"p95 {summary.llm_latency_p95_s:.2f}s"),
@@ -78,6 +77,9 @@ def render_html(run: RunResult) -> str:
         cards.append(("retries", str(summary.retries), "after rate limits, server errors or timeouts"))
     if summary.judge_calls:
         cards.append(("judge cost", format_cost(summary.judge_cost_usd), f"{summary.judge_calls} calls, not in cost"))
+    if summary.cached_calls:
+        cards.append(("saved by cache", format_cost(summary.saved_cost_usd),
+                      f"{summary.cached_calls} cached calls, {summary.saved_tokens:,} tokens"))
     if summary.n_unpriced_cases:
         cards.append(("unpriced cases", str(summary.n_unpriced_cases), "cost excludes them"))
     cards_html = "".join(f'<div class="card"><small>{_e(title)}</small><strong>{_e(value)}</strong>'
@@ -112,7 +114,7 @@ def _case(case: CaseResult) -> str:
     cost = case.trace.cost_usd
     summary_line = (f'<span class="badge">{status}</span><span class="cid">{_e(case.case_id)}</span>'
                     f'<span class="muted">{case.latency_s:.2f}s · '
-                    f'{"unpriced" if cost is None else format_cost(cost)}</span>'
+                    f'{"unpriced" if cost is None else format_cost(cost)}{" · cached" if case.cached else ""}</span>'
                     + (f'<span class="bad">{_e(", ".join(failed))}</span>' if failed else ""))
 
     body = ['<div class="grid2">',
@@ -132,7 +134,8 @@ def _case(case: CaseResult) -> str:
     if case.trace.llm_calls:
         rows = "".join(f"<tr><td>{_e(c.role)}</td><td>{_e(c.model)}</td><td class=\"num\">{c.prompt_tokens:,}</td>"
                        f"<td class=\"num\">{c.completion_tokens:,}</td><td class=\"num\">{c.latency_s:.2f}s</td>"
-                       f"<td class=\"num\">{'unpriced' if c.cost_usd is None else format_cost(c.cost_usd)}</td></tr>"
+                       f"<td class=\"num\">{'unpriced' if c.cost_usd is None else format_cost(c.cost_usd)}"
+                       f"{' (cached)' if c.cached else ''}</td></tr>"
                        for c in case.trace.llm_calls)
         body.append('<div class="label">LLM calls</div><div class="tw"><table><tr><th>role</th><th>model</th>'
                     '<th class="num">prompt</th><th class="num">completion</th><th class="num">latency</th>'
