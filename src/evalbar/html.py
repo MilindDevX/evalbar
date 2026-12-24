@@ -10,7 +10,7 @@ import json
 from html import escape
 from typing import Any
 
-from .report import format_cost, summarize
+from .report import Summary, case_count, case_label, format_cost, summarize
 from .runner import CaseResult, RunResult
 
 _CSS = """
@@ -63,15 +63,16 @@ def render_html(run: RunResult) -> str:
 
     chips = "".join(f"<span>{_e(key)}: {_e(value)}</span>"
                     for key, value in {**run.metadata, **run.environment}.items())
-    header = (f"<h1>{_e(run.name)}</h1><div class=\"muted\">{summary.n_cases} cases, {summary.n_errors} errors, "
+    header = (f"<h1>{_e(run.name)}</h1><div class=\"muted\">{case_count(summary)}, {summary.n_errors} errors, "
               f"started {_e(run.started_at)}, finished {_e(run.finished_at)}</div><div class=\"chips\">{chips}</div>")
 
     cards = [
-        ("cost (list price)", format_cost(summary.cost_usd), f"{format_cost(summary.cost_per_case)} per case"),
+        ("cost (list price)", format_cost(summary.cost_usd),
+         f"{format_cost(summary.cost_per_case)} per case" + (", one repeat" if summary.repeats > 1 else "")),
         ("tokens", f"{summary.prompt_tokens + summary.completion_tokens:,}",
          f"{summary.prompt_tokens:,} prompt / {summary.completion_tokens:,} completion"),
         ("LLM latency p50", f"{summary.llm_latency_p50_s:.2f}s", f"p95 {summary.llm_latency_p95_s:.2f}s"),
-        ("errors", str(summary.n_errors), f"of {summary.n_cases} cases"),
+        ("errors", str(summary.n_errors), f"of {case_count(summary)}"),
     ]
     if summary.retries:
         cards.append(("retries", str(summary.retries), "after rate limits, server errors or timeouts"))
@@ -91,15 +92,29 @@ def render_html(run: RunResult) -> str:
         f"</i></div></td><td class=\"num\">{s.mean:.3f}</td></tr>"
         for name, s in summary.scorers.items()
     )
-    scores_html = ('<h2>Scores</h2><div class="tw"><table><tr><th>scorer</th><th class="num">cases</th>'
+    scores_html = ('<h2>Scores</h2><div class="tw"><table><tr><th>scorer</th><th class="num">'
+                   f'{"scored" if summary.repeats > 1 else "cases"}</th>'
                    '<th class="num">passed</th><th class="num">pass rate</th><th></th>'
                    '<th class="num">mean</th></tr>'
                    f"{score_rows}</table></div>")
 
+    if summary.repeats > 1:
+        scores_html += _pass_rates(summary)
+
     ordered = sorted(run.cases, key=_case_rank)
-    cases_html = "<h2>Cases (failures first)</h2>" + "".join(_case(case) for case in ordered)
+    cases_html = "<h2>Cases (failures first)</h2>" + "".join(_case(case, run.repeats) for case in ordered)
     return head + header + f'<h2>Usage</h2><div class="cards">{cards_html}</div>' + scores_html + cases_html + \
         "</main></body></html>\n"
+
+
+def _pass_rates(summary: Summary) -> str:
+    rows = "".join(
+        f"<tr><td>{_e(case_id)}</td><td class=\"num\">{round(rate * summary.repeats)}/{summary.repeats}</td>"
+        f"<td class=\"num\">{rate:.0%}</td><td>{'flaky' if 0 < rate < 1 else '' if rate else 'always fails'}</td></tr>"
+        for case_id, rate in sorted(summary.case_pass_rates.items(), key=lambda item: item[1])
+    )
+    return (f'<h2>Pass rate per case ({len(summary.flaky_cases)} flaky)</h2><div class="tw"><table><tr><th>case</th>'
+            f'<th class="num">passed</th><th class="num">pass rate</th><th></th></tr>{rows}</table></div>')
 
 
 def _case_rank(case: CaseResult) -> int:
@@ -108,11 +123,11 @@ def _case_rank(case: CaseResult) -> int:
     return 1 if any(not score.passed for score in case.scores) else 2
 
 
-def _case(case: CaseResult) -> str:
+def _case(case: CaseResult, repeats: int) -> str:
     status = ["error", "fail", "pass"][_case_rank(case)]
     failed = [score.name for score in case.scores if not score.passed]
     cost = case.trace.cost_usd
-    summary_line = (f'<span class="badge">{status}</span><span class="cid">{_e(case.case_id)}</span>'
+    summary_line = (f'<span class="badge">{status}</span><span class="cid">{_e(case_label(case, repeats))}</span>'
                     f'<span class="muted">{case.latency_s:.2f}s · '
                     f'{"unpriced" if cost is None else format_cost(cost)}{" · cached" if case.cached else ""}</span>'
                     + (f'<span class="bad">{_e(", ".join(failed))}</span>' if failed else ""))
@@ -147,7 +162,8 @@ def _case(case: CaseResult) -> str:
         body.append('<div class="label">tool calls</div><div class="tw"><table><tr><th>tool</th><th>args</th>'
                     f'<th>result</th><th class="num">latency</th></tr>{rows}</table></div>')
 
-    return (f'<details class="case {status}" id="case-{_e(case.case_id)}"><summary>{summary_line}</summary>'
+    anchor = _e(case.case_id) + (f"-{case.repeat}" if repeats > 1 else "")
+    return (f'<details class="case {status}" id="case-{anchor}"><summary>{summary_line}</summary>'
             f'<div>{"".join(body)}</div></details>')
 
 

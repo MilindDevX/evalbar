@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import io
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from rich import box
 from rich.console import Console, Group
 from rich.table import Table
 from rich.text import Text
 
-from .report import format_cost, format_ids, live_llm_latencies, percentile
+from .report import by_case_id, format_cost, format_ids, live_llm_latencies, percentile
 from .runner import CaseResult, RunResult
 
 _EPSILON = 1e-9
@@ -21,10 +21,11 @@ _EPSILON = 1e-9
 class ScorerDiff:
     name: str
     n: int
-    base_passed: int
-    head_passed: int
-    regressions: list[str]
+    base_passed: float  # each case adds its pass rate: 0 or 1 when it ran once, a fraction with --repeat
+    head_passed: float
+    regressions: list[str]  # cases whose pass rate fell
     fixes: list[str]
+    case_rates: dict[str, tuple[float, float]] = field(default_factory=dict)  # only when a run had repeats
 
     @property
     def base_rate(self) -> float:
@@ -37,6 +38,12 @@ class ScorerDiff:
     @property
     def delta(self) -> float:
         return self.head_rate - self.base_rate
+
+    def describe(self, case_ids: Sequence[str]) -> str:
+        """Case ids, with the pass rate before and after when either run had repeats."""
+        return format_ids([
+            f"{case_id} ({self.case_rates[case_id][0]:.0%} -> {self.case_rates[case_id][1]:.0%})"
+            if case_id in self.case_rates else case_id for case_id in case_ids])
 
 
 @dataclass(frozen=True)
@@ -55,6 +62,8 @@ class RunDiff:
     head_tokens_per_case: float
     base_llm_latency_p50_s: float
     head_llm_latency_p50_s: float
+    base_repeats: int = 1
+    head_repeats: int = 1
 
     @property
     def cost_change(self) -> float | None:
@@ -66,13 +75,17 @@ class RunDiff:
 
 def diff_runs(base: RunResult, head: RunResult) -> RunDiff:
     """Compare on the cases both runs share, so a changed dataset cannot fake a gain."""
-    base_cases = {case.case_id: case for case in base.cases}
-    head_cases = {case.case_id: case for case in head.cases}
+    base_cases, head_cases = by_case_id(base.cases), by_case_id(head.cases)
     common = [case_id for case_id in base_cases if case_id in head_cases]
     pairs = [(base_cases[case_id], head_cases[case_id]) for case_id in common]
+    base_shared = [case for repeats, _ in pairs for case in repeats]
+    head_shared = [case for _, repeats in pairs for case in repeats]
+    base_errors = {case.case_id for case in base_shared if case.error is not None}
+    head_errors = {case.case_id for case in head_shared if case.error is not None}
+    repeated = base.repeats > 1 or head.repeats > 1
 
     scorer_names = [name for name in base.scorer_names if name in head.scorer_names]
-    scorers = [_diff_scorer(name, pairs) for name in scorer_names]
+    scorers = [_diff_scorer(name, pairs, repeated) for name in scorer_names]
 
     return RunDiff(
         base_name=base.name,
@@ -81,14 +94,16 @@ def diff_runs(base: RunResult, head: RunResult) -> RunDiff:
         scorers=scorers,
         added_cases=[case_id for case_id in head_cases if case_id not in base_cases],
         removed_cases=[case_id for case_id in base_cases if case_id not in head_cases],
-        new_errors=[b.case_id for b, h in pairs if b.error is None and h.error is not None],
-        fixed_errors=[b.case_id for b, h in pairs if b.error is not None and h.error is None],
-        base_cost_per_case=_cost_per_case([b for b, _ in pairs]),
-        head_cost_per_case=_cost_per_case([h for _, h in pairs]),
-        base_tokens_per_case=_tokens_per_case([b for b, _ in pairs]),
-        head_tokens_per_case=_tokens_per_case([h for _, h in pairs]),
-        base_llm_latency_p50_s=_llm_p50([b for b, _ in pairs]),
-        head_llm_latency_p50_s=_llm_p50([h for _, h in pairs]),
+        new_errors=[case_id for case_id in common if case_id in head_errors - base_errors],
+        fixed_errors=[case_id for case_id in common if case_id in base_errors - head_errors],
+        base_cost_per_case=_cost_per_case(base_shared),
+        head_cost_per_case=_cost_per_case(head_shared),
+        base_tokens_per_case=_tokens_per_case(base_shared),
+        head_tokens_per_case=_tokens_per_case(head_shared),
+        base_llm_latency_p50_s=_llm_p50(base_shared),
+        head_llm_latency_p50_s=_llm_p50(head_shared),
+        base_repeats=base.repeats,
+        head_repeats=head.repeats,
     )
 
 
@@ -107,7 +122,7 @@ def check_gates(diff: RunDiff, *, fail_on_drop: float | None = None, scorers: Se
                 continue
             drop = scorer.base_rate - scorer.head_rate
             if drop > fail_on_drop + _EPSILON:
-                cases = format_ids(scorer.regressions)
+                cases = scorer.describe(scorer.regressions)
                 failures.append(
                     f"{scorer.name} dropped {drop * 100:.1f} pts ({scorer.base_rate:.1%} -> {scorer.head_rate:.1%}),"
                     f" allowed {fail_on_drop * 100:.1f}; regressed: {cases}"
@@ -134,8 +149,8 @@ def _cost_gate(diff: RunDiff, max_increase: float) -> str | None:
 
 
 def diff_renderable(diff: RunDiff) -> Group:
-    parts: list = [Text(f"evalbar diff: {diff.base_name} -> {diff.head_name}  ({diff.n_common} shared cases)",
-                        style="bold")]
+    parts: list = [Text(f"evalbar diff: {diff.base_name} -> {diff.head_name}  "
+                        f"({diff.n_common} shared cases{_repeats_note(diff)})", style="bold")]
     if diff.added_cases or diff.removed_cases:
         parts.append(Text(f"  only in head: {format_ids(diff.added_cases)}; "
                           f"only in base: {format_ids(diff.removed_cases)}", style="yellow"))
@@ -152,9 +167,9 @@ def diff_renderable(diff: RunDiff) -> Group:
     parts.append(table)
     for scorer in diff.scorers:
         if scorer.regressions:
-            parts.append(Text(f"regressed {scorer.name}: {format_ids(scorer.regressions)}", style="red"))
+            parts.append(Text(f"regressed {scorer.name}: {scorer.describe(scorer.regressions)}", style="red"))
         if scorer.fixes:
-            parts.append(Text(f"fixed {scorer.name}: {format_ids(scorer.fixes)}", style="green"))
+            parts.append(Text(f"fixed {scorer.name}: {scorer.describe(scorer.fixes)}", style="green"))
 
     usage = Table(title="Usage per case", title_justify="left", box=box.SIMPLE_HEAD)
     for column in ("metric", "base", "head", "change"):
@@ -178,13 +193,14 @@ def render_diff(diff: RunDiff, width: int | None = None) -> str:
 def render_markdown(diff: RunDiff, failures: Sequence[str] = ()) -> str:
     """GitHub-flavoured markdown, e.g. for $GITHUB_STEP_SUMMARY or a PR comment."""
     lines = [f"### evalbar diff: {diff.base_name} -> {diff.head_name}", "",
-             f"{diff.n_common} shared cases."]
+             f"{diff.n_common} shared cases{_repeats_note(diff)}."]
     if diff.added_cases or diff.removed_cases:
         lines.append(f"Only in head: {format_ids(diff.added_cases)}. Only in base: {format_ids(diff.removed_cases)}.")
     lines += ["", "| scorer | cases | base | head | change | regressed | fixed |", "|---|---|---|---|---|---|---|"]
     for scorer in diff.scorers:
         lines.append(f"| {scorer.name} | {scorer.n} | {scorer.base_rate:.1%} | {scorer.head_rate:.1%} | "
-                     f"{scorer.delta * 100:+.1f} pts | {format_ids(scorer.regressions)} | {format_ids(scorer.fixes)} |")
+                     f"{scorer.delta * 100:+.1f} pts | {scorer.describe(scorer.regressions)} | "
+                     f"{scorer.describe(scorer.fixes)} |")
     lines += ["", "| per case | base | head | change |", "|---|---|---|---|"]
     lines += [f"| {' | '.join(row)} |" for row in _usage_rows(diff)]
     if diff.new_errors:
@@ -198,26 +214,37 @@ def render_markdown(diff: RunDiff, failures: Sequence[str] = ()) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _diff_scorer(name: str, pairs: list[tuple[CaseResult, CaseResult]]) -> ScorerDiff:
-    n = base_passed = head_passed = 0
-    regressions, fixes = [], []
+def _repeats_note(diff: RunDiff) -> str:
+    if diff.base_repeats == diff.head_repeats:
+        return f", {diff.base_repeats} repeats per case" if diff.base_repeats > 1 else ""
+
+    def times(repeats: int) -> str:
+        return "once" if repeats == 1 else f"{repeats} times"
+
+    return f"; base ran each case {times(diff.base_repeats)}, head {times(diff.head_repeats)}"
+
+
+def _diff_scorer(name: str, pairs: list[tuple[list[CaseResult], list[CaseResult]]], repeated: bool) -> ScorerDiff:
+    rates = {}
     for base_case, head_case in pairs:
-        before = _passed(base_case, name)
-        after = _passed(head_case, name)
-        if before is None or after is None:
-            continue
-        n += 1
-        base_passed += before
-        head_passed += after
-        if before and not after:
-            regressions.append(base_case.case_id)
-        elif after and not before:
-            fixes.append(base_case.case_id)
-    return ScorerDiff(name, n, base_passed, head_passed, regressions, fixes)
+        before, after = _pass_rate(base_case, name), _pass_rate(head_case, name)
+        if before is not None and after is not None:
+            rates[base_case[0].case_id] = (before, after)
+    return ScorerDiff(
+        name=name,
+        n=len(rates),
+        base_passed=sum(before for before, _ in rates.values()),
+        head_passed=sum(after for _, after in rates.values()),
+        regressions=[case_id for case_id, (before, after) in rates.items() if after < before - _EPSILON],
+        fixes=[case_id for case_id, (before, after) in rates.items() if after > before + _EPSILON],
+        case_rates=rates if repeated else {},
+    )
 
 
-def _passed(case: CaseResult, name: str) -> bool | None:
-    return next((score.passed for score in case.scores if score.name == name), None)
+def _pass_rate(repeats: list[CaseResult], name: str) -> float | None:
+    """Share of a case's repeats that passed this scorer, or None when it never applied."""
+    passed = [score.passed for case in repeats for score in case.scores if score.name == name]
+    return sum(passed) / len(passed) if passed else None
 
 
 def _cost_per_case(cases: list[CaseResult]) -> float | None:

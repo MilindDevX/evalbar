@@ -16,7 +16,7 @@ from rich.console import Console
 from .cache import ResponseCache
 from .diff import check_gates, diff_renderable, diff_runs, render_markdown
 from .html import render_html
-from .report import load_run, report_renderable, save_run
+from .report import case_label, load_run, report_renderable, save_run
 from .runner import CaseResult, Eval, RunResult, run
 
 
@@ -38,6 +38,8 @@ def main(argv: list[str] | None = None) -> int:
                          help="only rerun the cases that failed or crashed in this run file")
     run_cmd.add_argument("--workers", type=_positive_int, default=1, metavar="N",
                          help="run N cases at the same time in threads (default: 1)")
+    run_cmd.add_argument("--repeat", type=_positive_int, default=1, metavar="N",
+                         help="run every case N times and report pass rates and flaky cases (N times the cost)")
     run_cmd.add_argument("--cache", action="store_true",
                          help="reuse model responses saved in .evalbar/cache/ and save new ones")
     run_cmd.add_argument("--quiet", action="store_true", help="no per-case progress lines")
@@ -100,6 +102,7 @@ def _run(args: argparse.Namespace, console: Console) -> int:
             console.print(f"no failed cases in {args.only_failed}; nothing to run")
             return 0
     total = min(len(evaluation.dataset), args.limit) if args.limit is not None else len(evaluation.dataset)
+    total *= args.repeat
     progress = {"done": 0}
 
     def on_case(result: CaseResult) -> None:
@@ -108,9 +111,10 @@ def _run(args: argparse.Namespace, console: Console) -> int:
             return
         failed = [score.name for score in result.scores if not score.passed]
         status = "ERROR" if result.error else ("fail: " + ", ".join(failed) if failed else "ok")
-        print(f"[{progress['done']}/{total}] {result.case_id} {result.latency_s:.2f}s {status}", file=sys.stderr)
+        print(f"[{progress['done']}/{total}] {case_label(result, args.repeat)} {result.latency_s:.2f}s {status}",
+              file=sys.stderr)
 
-    result = run(evaluation, limit=args.limit, workers=args.workers,
+    result = run(evaluation, limit=args.limit, workers=args.workers, repeat=args.repeat,
                  cache=ResponseCache() if args.cache else None, on_case=on_case)
     out = args.out or f"runs/{evaluation.name}-{datetime.now():%Y%m%d-%H%M%S}.json"
     path = save_run(result, out)
@@ -128,7 +132,7 @@ def _select_cases(evaluation: Eval, only: list[str], only_failed: str | None) ->
 
     selected = set(only)
     if only_failed:
-        failed = [case.case_id for case in _load_run_file(only_failed).cases if case.failed]
+        failed = list(dict.fromkeys(case.case_id for case in _load_run_file(only_failed).cases if case.failed))
         gone = [case_id for case_id in failed if case_id not in ids]
         if gone and len(gone) == len(failed):
             raise UsageError(f"none of the failed cases in {only_failed} are in this dataset; wrong run file?")

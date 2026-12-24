@@ -32,6 +32,7 @@ class CallSettings:
     max_retries: int = 0
     sleep: Callable[[float], None] = time.sleep
     cache: ResponseCache | None = None
+    repeat: int = 1  # which repeat of the case this is; each has its own cached answers
     seen: Counter[str] = field(default_factory=Counter)  # identical requests made so far in this case
 
 
@@ -86,9 +87,10 @@ def _cache_key(kwargs: dict[str, Any], settings: CallSettings | None) -> str | N
         return None  # a stream is consumed by the pipeline as it arrives, so there is nothing to store
     try:
         request = settings.cache.key(kwargs)
-        # A pipeline that asks the same thing twice (say, to take a vote) wants two answers.
+        # A pipeline that asks the same thing twice (say, to take a vote) wants two answers, and
+        # repeats that shared one answer would make every case look stable.
         settings.seen[request] += 1
-        return settings.cache.key(kwargs, occurrence=settings.seen[request])
+        return settings.cache.key(kwargs, occurrence=settings.seen[request], repeat=settings.repeat)
     except TypeError as exc:
         warnings.warn(f"evalbar: a model call was not cached: {exc}", stacklevel=3)
         return None
