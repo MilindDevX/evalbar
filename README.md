@@ -62,6 +62,7 @@ my_eval = Eval(
         regex("answer", r"^The user", must_match=False),     # style rule
     ],
     min_interval_s=2.0,                                      # simple rate limit
+    max_retries=3,                                           # per model call; 3 is the default
 )
 ```
 
@@ -81,6 +82,8 @@ A case in `cases.jsonl`:
 ```
 
 `--only` with an id that is not in the dataset stops before any model call and lists the closest ids. `--only-failed` picks the cases that crashed or failed at least one scorer in that run file; used together, the two flags run both sets.
+
+Model calls made through `completion()` are retried when the provider answers `429` (rate limited) or `5xx`, or times out, so a short outage does not look like a drop in quality. The wait doubles each time, with some randomness; if the provider sends `Retry-After`, that is used instead (a wait of more than 60 seconds is not worth holding a run for, so the case fails at once). Errors such as `400`, `401` and `403` are never retried. The report shows the total number of retries and the run file has the count per case.
 
 A scorer is any `(output, case) -> Score | None` function. Built-ins return `None` when the case has no expectation for them (for example `contains("secondary_themes")` on a case without `expected.secondary_themes`), so every scorer is averaged only over the cases it applies to.
 

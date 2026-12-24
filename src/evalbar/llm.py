@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import os
+import random
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 # Use the price table bundled with the installed LiteLLM instead of fetching the latest one
@@ -12,7 +17,29 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 import litellm  # noqa: E402
 
-from .trace import record_llm_call
+from .trace import record_llm_call, record_retry
+
+_MAX_WAIT_S = 60.0
+
+
+@dataclass(frozen=True)
+class CallSettings:
+    """How completion() behaves while the runner works on one case."""
+
+    max_retries: int = 0
+    sleep: Callable[[float], None] = time.sleep
+
+
+_settings: ContextVar[CallSettings | None] = ContextVar("evalbar_call_settings", default=None)
+
+
+@contextmanager
+def call_settings(settings: CallSettings) -> Iterator[None]:
+    token = _settings.set(settings)
+    try:
+        yield
+    finally:
+        _settings.reset(token)
 
 
 def completion(**kwargs: Any) -> Any:
@@ -20,10 +47,15 @@ def completion(**kwargs: Any) -> Any:
 
     Cost comes from LiteLLM's price table (list price). A model with no known price is
     recorded as None so reports never treat it as free.
+
+    Inside `evalbar run`, rate limits, server errors and timeouts are retried (see
+    Eval.max_retries). Outside a run this is a plain litellm.completion call.
     """
-    started = time.perf_counter()
-    response = litellm.completion(**kwargs)
-    latency_s = time.perf_counter() - started
+    settings = _settings.get()
+    if settings is None:
+        response, latency_s = _timed_call(kwargs)
+    else:
+        response, latency_s = _call_with_retries(kwargs, settings)
 
     usage = getattr(response, "usage", None)
     record_llm_call(
@@ -34,6 +66,47 @@ def completion(**kwargs: Any) -> Any:
         cost_usd=_cost(response),
     )
     return response
+
+
+def _timed_call(kwargs: dict[str, Any]) -> tuple[Any, float]:
+    started = time.perf_counter()
+    response = litellm.completion(**kwargs)
+    return response, time.perf_counter() - started
+
+
+def _call_with_retries(kwargs: dict[str, Any], settings: CallSettings) -> tuple[Any, float]:
+    """Return the response and the latency of the attempt that worked (failed attempts and waits excluded)."""
+    # LiteLLM retries some providers silently (OpenAI twice, Groq never). Do all retrying
+    # here instead, so every provider behaves the same and the recorded count is true.
+    limits = [kwargs[name] for name in ("max_retries", "num_retries") if kwargs.get(name) is not None]
+    max_retries = limits[0] if limits else settings.max_retries
+    kwargs = {key: value for key, value in kwargs.items() if key != "num_retries"} | {"max_retries": 0}
+
+    attempt = 0
+    while True:
+        try:
+            return _timed_call(kwargs)
+        except Exception as exc:
+            wait = _retry_wait(exc, attempt)
+            if wait is None or attempt >= max_retries:
+                raise
+        attempt += 1
+        record_retry()
+        settings.sleep(wait)
+
+
+def _retry_wait(exc: Exception, attempt: int) -> float | None:
+    """Seconds to wait before trying again, or None when another attempt cannot help."""
+    status = getattr(exc, "status_code", None)  # LiteLLM sets one on every provider error; a timeout is 408
+    if not isinstance(status, int) or not (status in (408, 429) or status >= 500):
+        return None
+    headers = getattr(exc, "litellm_response_headers", None) or {}
+    try:
+        asked = float(headers.get("retry-after"))
+    except (TypeError, ValueError):
+        # Jitter keeps parallel workers from all retrying at the same moment.
+        return min(2.0 ** attempt, _MAX_WAIT_S) * random.uniform(0.5, 1.0)
+    return asked if 0 <= asked <= _MAX_WAIT_S else None
 
 
 def _cost(response: Any) -> float | None:

@@ -32,6 +32,7 @@ class Summary:
     n_errors: int
     scorers: dict[str, ScorerSummary]
     llm_calls: int
+    retries: int
     prompt_tokens: int
     completion_tokens: int
     cost_usd: float
@@ -62,6 +63,7 @@ def summarize(run: RunResult) -> Summary:
         n_errors=sum(case.error is not None for case in run.cases),
         scorers=scorers,
         llm_calls=sum(len(case.trace.pipeline_calls) for case in run.cases),
+        retries=sum(case.retries for case in run.cases),
         prompt_tokens=sum(case.trace.prompt_tokens for case in run.cases),
         completion_tokens=sum(case.trace.completion_tokens for case in run.cases),
         cost_usd=sum(call.cost_usd or 0.0 for case in run.cases for call in case.trace.pipeline_calls),
@@ -100,6 +102,7 @@ def report_renderable(run: RunResult, max_failures: int = 15) -> Group:
     usage.add_column("value", justify="right")
     per_case = summary.n_cases or 1
     usage.add_row("LLM calls", str(summary.llm_calls))
+    usage.add_row("retries", str(summary.retries))
     usage.add_row("prompt tokens", f"{summary.prompt_tokens:,}")
     usage.add_row("completion tokens", f"{summary.completion_tokens:,}")
     usage.add_row("cost (list price)", format_cost(summary.cost_usd))

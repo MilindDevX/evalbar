@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .dataset import Case
+from .llm import CallSettings, call_settings
 from .scorers import Score, ScoreFn, Scorer, as_scorer
 from .trace import Trace
 
@@ -25,8 +26,11 @@ class Eval:
     scorers: Sequence[Scorer | ScoreFn]
     min_interval_s: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
+    max_retries: int = 3  # per model call, for rate limits, server errors and timeouts
 
     def __post_init__(self) -> None:
+        if self.max_retries < 0:
+            raise ValueError(f"max_retries must be 0 or more, got {self.max_retries}")
         self.scorers = [as_scorer(scorer) for scorer in self.scorers]
         seen: set[str] = set()
         for scorer in self.scorers:
@@ -46,6 +50,10 @@ class CaseResult:
     trace: Trace
     scores: list[Score]
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def retries(self) -> int:
+        return self.trace.retries
 
     @property
     def failed(self) -> bool:
@@ -138,7 +146,8 @@ def run(
             if wait > 0:
                 sleep(wait)
         last_start = clock()
-        result = _run_case(evaluation, case)
+        with call_settings(CallSettings(max_retries=evaluation.max_retries, sleep=sleep)):
+            result = _run_case(evaluation, case)
         results.append(result)
         if on_case is not None:
             on_case(result)
