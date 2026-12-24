@@ -1,0 +1,44 @@
+name: evalbar diff
+description: Compare two evalbar run files, comment the result on the pull request, and fail when quality drops or cost rises.
+branding:
+  icon: bar-chart-2
+  color: blue
+
+inputs:
+  base:
+    description: Baseline run file, for example one committed on main.
+    required: true
+  head:
+    description: Run file of this change, written by an earlier `evalbar run --out` step.
+    required: true
+  fail-on-drop:
+    description: Fail when a scorer's pass rate drops by more than this fraction (0.02 = 2 points). Empty means no gate.
+    default: ""
+  max-cost-increase:
+    description: Fail when cost per case rises by more than this fraction (0.2 = 20%). Empty means no gate.
+    default: ""
+  scorers:
+    description: Scorers the quality gate applies to, one per line. Empty means all.
+    default: ""
+  comment-key:
+    description: Give each eval its own key when one pull request has several, so each keeps its own comment.
+    default: default
+  github-token:
+    description: "Token used for the comment. The job needs `pull-requests: write`."
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/pr-comment.sh"
+      env:
+        BASE: ${{ inputs.base }}
+        HEAD: ${{ inputs.head }}
+        FAIL_ON_DROP: ${{ inputs.fail-on-drop }}
+        MAX_COST_INCREASE: ${{ inputs.max-cost-increase }}
+        SCORERS: ${{ inputs.scorers }}
+        COMMENT_KEY: ${{ inputs.comment-key }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}

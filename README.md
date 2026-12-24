@@ -149,8 +149,27 @@ Forward (v1 to v2), the quality gate passes, but `--max-cost-increase 0.10` fail
 
 GitHub Actions:
 
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs this repo's tests on Python 3.10–3.13. It also dogfoods the gate: it runs the offline quickstart and diffs it against the committed [`examples/quickstart/baseline.json`](examples/quickstart/baseline.json), so no API key is needed.
-- [`examples/ci/evalbar-gate.yml`](examples/ci/evalbar-gate.yml) is a template to copy into your project. It runs your eval against a real model on pull requests, compares it with a committed baseline, writes the table to the job summary and uploads the run file.
+The repository is also a GitHub Action. It compares two run files, posts the table as a pull request comment, updates that same comment on later pushes, and fails the job when a gate fails:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write                  # for the comment
+steps:
+  # ... check out, install evalbar, then:
+  - run: evalbar run evals/my_eval.py --out runs/head.json --quiet
+  - uses: MilindDevX/evalbar@v0.2.0
+    with:
+      base: evals/baseline.json
+      head: runs/head.json
+      fail-on-drop: "0.02"              # optional gates, same meaning as the flags above
+      max-cost-increase: "0.20"
+```
+
+`scorers` (one per line) limits the quality gate to those scorers, and `comment-key` keeps separate comments when one pull request runs several evals. Pull requests from forks get a read-only token, so there the table appears only in the job summary; the gate works the same.
+
+- [`examples/ci/evalbar-gate.yml`](examples/ci/evalbar-gate.yml) is a complete workflow to copy into your project. It runs your eval against a real model on pull requests and compares it with a committed baseline.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs this repo's tests on Python 3.10–3.13 and uses the action on the offline quickstart, compared with the committed [`examples/quickstart/baseline.json`](examples/quickstart/baseline.json), so no API key is needed.
 
 ## First real user: FeedbackOS's feedback classifier
 
