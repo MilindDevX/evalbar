@@ -10,12 +10,12 @@ import json
 from html import escape
 from typing import Any
 
-from .report import Summary, case_count, case_label, format_cost, summarize
+from .report import Summary, case_count, case_label, format_cost, format_latency, summarize
 from .runner import CaseResult, RunResult
 
 _CSS = """
 :root { --bg:#f7f7f5; --card:#fff; --ink:#1d1d1f; --ink2:#5f6368; --line:#e3e3df;
-  --ok:#1a7f37; --ok-bg:#e6f4ea; --bad:#b42318; --bad-bg:#fdecea; --warn:#9a6700; --warn-bg:#fff4d6;
+  --ok:#187433; --ok-bg:#e6f4ea; --bad:#b42318; --bad-bg:#fdecea; --warn:#9a6700; --warn-bg:#fff4d6;
   --bar:#2f6fde; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 @media (prefers-color-scheme: dark) { :root { --bg:#141416; --card:#1d1d20; --ink:#ececf1; --ink2:#a1a1aa;
   --line:#2e2e33; --ok:#4ac26b; --ok-bg:#12261a; --bad:#ff7b72; --bad-bg:#2d1414; --warn:#e3b341;
@@ -37,7 +37,7 @@ tr:last-child > td { border-bottom:0; }
 th, td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
 th { color:var(--ink2); font-weight:600; font-size:12px; text-transform:uppercase; letter-spacing:.03em; }
 td.num, th.num { text-align:right; font-variant-numeric: tabular-nums; }
-.bar { height:6px; background:var(--line); border-radius:3px; min-width:80px; }
+.bar { height:6px; background:var(--line); border-radius:3px; min-width:80px; margin-top:7px; }
 .bar i { display:block; height:6px; background:var(--bar); border-radius:3px; }
 details.case { background:var(--card); border:1px solid var(--line); border-radius:10px; margin:8px 0; }
 details.case > summary { cursor:pointer; padding:10px 12px; display:flex; gap:10px; align-items:baseline;
@@ -53,6 +53,9 @@ pre { font-family:var(--mono); font-size:12.5px; background:var(--bg); border:1p
 .label { font-size:12px; color:var(--ink2); text-transform:uppercase; letter-spacing:.03em; margin-top:8px; }
 .ok { color:var(--ok); } .bad { color:var(--bad); }
 """
+
+# A wide table scrolls inside its box; tabindex lets the keyboard reach it to scroll.
+_TABLE = '<div class="tw" tabindex="0"><table>'
 
 
 def render_html(run: RunResult) -> str:
@@ -71,7 +74,8 @@ def render_html(run: RunResult) -> str:
          f"{format_cost(summary.cost_per_case)} per case" + (", one repeat" if summary.repeats > 1 else "")),
         ("tokens", f"{summary.prompt_tokens + summary.completion_tokens:,}",
          f"{summary.prompt_tokens:,} prompt / {summary.completion_tokens:,} completion"),
-        ("LLM latency p50", f"{summary.llm_latency_p50_s:.2f}s", f"p95 {summary.llm_latency_p95_s:.2f}s"),
+        ("LLM latency p50", format_latency(summary.llm_latency_p50_s),
+         "no live calls" if summary.llm_latency_p95_s is None else f"p95 {format_latency(summary.llm_latency_p95_s)}"),
         ("errors", str(summary.n_errors), f"of {case_count(summary)}"),
     ]
     if summary.retries:
@@ -92,9 +96,10 @@ def render_html(run: RunResult) -> str:
         f"</i></div></td><td class=\"num\">{s.mean:.3f}</td></tr>"
         for name, s in summary.scorers.items()
     )
-    scores_html = ('<h2>Scores</h2><div class="tw"><table><tr><th>scorer</th><th class="num">'
+    scores_html = ('<h2>Scores</h2>'
+                   f'{_TABLE}<tr><th>scorer</th><th class="num">'
                    f'{"scored" if summary.repeats > 1 else "cases"}</th>'
-                   '<th class="num">passed</th><th class="num">pass rate</th><th></th>'
+                   '<th class="num">passed</th><th class="num">pass rate</th><td></td>'
                    '<th class="num">mean</th></tr>'
                    f"{score_rows}</table></div>")
 
@@ -110,11 +115,18 @@ def render_html(run: RunResult) -> str:
 def _pass_rates(summary: Summary) -> str:
     rows = "".join(
         f"<tr><td>{_e(case_id)}</td><td class=\"num\">{round(rate * summary.repeats)}/{summary.repeats}</td>"
-        f"<td class=\"num\">{rate:.0%}</td><td>{'flaky' if 0 < rate < 1 else '' if rate else 'always fails'}</td></tr>"
+        f"<td class=\"num\">{rate:.0%}</td><td>{_verdict(rate)}</td></tr>"
         for case_id, rate in sorted(summary.case_pass_rates.items(), key=lambda item: item[1])
     )
-    return (f'<h2>Pass rate per case ({len(summary.flaky_cases)} flaky)</h2><div class="tw"><table><tr><th>case</th>'
-            f'<th class="num">passed</th><th class="num">pass rate</th><th></th></tr>{rows}</table></div>')
+    return (f'<h2>Pass rate per case ({len(summary.flaky_cases)} flaky)</h2>'
+            f'{_TABLE}<tr><th>case</th>'
+            f'<th class="num">passed</th><th class="num">pass rate</th><th>verdict</th></tr>{rows}</table></div>')
+
+
+def _verdict(pass_rate: float) -> str:
+    if 0 < pass_rate < 1:
+        return "flaky"
+    return "always passes" if pass_rate else "always fails"
 
 
 def _case_rank(case: CaseResult) -> int:
@@ -144,7 +156,8 @@ def _case(case: CaseResult, repeats: int) -> str:
         rows = "".join(f'<tr><td>{_e(s.name)}</td><td class="{"ok" if s.passed else "bad"}">'
                        f'{"pass" if s.passed else "fail"}</td><td class="num">{s.value:.2f}</td>'
                        f"<td>{_e(s.reason)}</td></tr>" for s in case.scores)
-        body.append('<div class="label">scores</div><div class="tw"><table><tr><th>scorer</th><th>result</th>'
+        body.append('<div class="label">scores</div>'
+                    f'{_TABLE}<tr><th>scorer</th><th>result</th>'
                     f'<th class="num">value</th><th>reason</th></tr>{rows}</table></div>')
     if case.trace.llm_calls:
         rows = "".join(f"<tr><td>{_e(c.role)}</td><td>{_e(c.model)}</td><td class=\"num\">{c.prompt_tokens:,}</td>"
@@ -152,14 +165,16 @@ def _case(case: CaseResult, repeats: int) -> str:
                        f"<td class=\"num\">{'unpriced' if c.cost_usd is None else format_cost(c.cost_usd)}"
                        f"{' (cached)' if c.cached else ''}</td></tr>"
                        for c in case.trace.llm_calls)
-        body.append('<div class="label">LLM calls</div><div class="tw"><table><tr><th>role</th><th>model</th>'
+        body.append('<div class="label">LLM calls</div>'
+                    f'{_TABLE}<tr><th>role</th><th>model</th>'
                     '<th class="num">prompt</th><th class="num">completion</th><th class="num">latency</th>'
                     f'<th class="num">cost</th></tr>{rows}</table></div>')
     if case.trace.tool_calls:
         rows = "".join(f"<tr><td>{_e(t.name)}</td><td><pre>{_e(_pretty(t.args))}</pre></td>"
                        f"<td><pre>{_e(t.error or _pretty(t.result))}</pre></td>"
                        f"<td class=\"num\">{t.latency_s:.3f}s</td></tr>" for t in case.trace.tool_calls)
-        body.append('<div class="label">tool calls</div><div class="tw"><table><tr><th>tool</th><th>args</th>'
+        body.append('<div class="label">tool calls</div>'
+                    f'{_TABLE}<tr><th>tool</th><th>args</th>'
                     f'<th>result</th><th class="num">latency</th></tr>{rows}</table></div>')
 
     anchor = _e(case.case_id) + (f"-{case.repeat}" if repeats > 1 else "")

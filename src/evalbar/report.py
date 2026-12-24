@@ -51,8 +51,8 @@ class Summary:
     saved_cost_usd: float
     latency_p50_s: float
     latency_p95_s: float
-    llm_latency_p50_s: float
-    llm_latency_p95_s: float
+    llm_latency_p50_s: float | None  # None when no case made only live model calls
+    llm_latency_p95_s: float | None
 
     @property
     def flaky_cases(self) -> list[str]:
@@ -100,8 +100,8 @@ def summarize(run: RunResult) -> Summary:
         saved_cost_usd=_known_cost(cached),
         latency_p50_s=percentile(latencies, 0.50),
         latency_p95_s=percentile(latencies, 0.95),
-        llm_latency_p50_s=percentile(llm_latencies, 0.50),
-        llm_latency_p95_s=percentile(llm_latencies, 0.95),
+        llm_latency_p50_s=percentile(llm_latencies, 0.50) if llm_latencies else None,
+        llm_latency_p95_s=percentile(llm_latencies, 0.95) if llm_latencies else None,
     )
 
 
@@ -163,7 +163,8 @@ def report_renderable(run: RunResult, max_failures: int = 15) -> Group:
         usage.add_row("cached calls", str(summary.cached_calls))
         usage.add_row("saved by cache", f"{format_cost(summary.saved_cost_usd)}, {summary.saved_tokens:,} tokens")
     usage.add_row("case latency p50 / p95", f"{summary.latency_p50_s:.2f}s / {summary.latency_p95_s:.2f}s")
-    usage.add_row("LLM latency p50 / p95", f"{summary.llm_latency_p50_s:.2f}s / {summary.llm_latency_p95_s:.2f}s")
+    usage.add_row("LLM latency p50 / p95",
+                  f"{format_latency(summary.llm_latency_p50_s)} / {format_latency(summary.llm_latency_p95_s)}")
     parts.append(usage)
     cached_cases = [case_label(case, run.repeats) for case in run.cases if case.cached]
     if cached_cases:
@@ -258,6 +259,10 @@ def format_ids(case_ids: Sequence[str]) -> str:
 
 def format_cost(usd: float) -> str:
     return f"${usd:.4f}" if usd >= 0.01 or usd == 0 else f"${usd:.6f}"
+
+
+def format_latency(seconds: float | None) -> str:
+    return "n/a" if seconds is None else f"{seconds:.2f}s"
 
 
 def percentile(sorted_values: list[float], fraction: float) -> float:
