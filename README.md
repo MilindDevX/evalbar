@@ -6,11 +6,13 @@ Small eval and tracing harness for LLM pipelines. Point it at any Python functio
 - **Plain datasets**: JSONL (one JSON object per line) or YAML.
 - **Traces**: tokens, latency and list-price cost per case through [LiteLLM](https://github.com/BerriAI/litellm), so any provider works; tool calls via a decorator.
 - **Scorers**: exact match, contains, regex, JSON-schema validity, retrieval recall@k, and an LLM-as-judge with a rubric whose own cost is reported apart from the pipeline's.
-- **Diffs and CI gates**: `evalbar diff base.json head.json --fail-on-drop 0.02` names the regressed cases and exits 1 when quality drops (or cost rises past `--max-cost-increase`).
+- **Diffs and CI gates**: `evalbar diff base.json head.json --fail-on-drop 0.02` names the regressed cases and exits 1 when quality drops (or cost rises past `--max-cost-increase`). A GitHub Action posts the diff on the pull request.
+- **Fast, cheap reruns**: parallel cases (`--workers`), saved model responses (`--cache`), and `--only-failed` to rerun just what broke.
+- **Repeats and retries**: `--repeat N` shows pass rates and flaky cases. Rate limits, server errors and timeouts are retried before a case counts as failed.
 - **Reports**: a terminal table, a JSON run file, and a single self-contained HTML page (`evalbar html`).
 - **Honest numbers**: a crashed case fails every scorer it applies to instead of disappearing; an unknown price is reported as unknown, never as $0.
 
-Status: 0.1.0 is on [PyPI](https://pypi.org/project/evalbar/) (Python 3.10+). M1–M4 of the [roadmap](docs/roadmap.md) are done. Design and comparison with promptfoo, DeepEval and Ragas: [docs/design.md](docs/design.md).
+Status: on [PyPI](https://pypi.org/project/evalbar/) (Python 3.10+); what each version added is in the [roadmap](docs/roadmap.md). Design and comparison with promptfoo, DeepEval and Ragas: [docs/design.md](docs/design.md).
 
 ## Install
 

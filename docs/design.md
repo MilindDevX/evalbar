@@ -34,7 +34,7 @@ Existing tools answer these, but they are large frameworks with their own config
 - Prompt management or a prompt templating language.
 - Synthetic dataset generation.
 - A large catalogue of LLM-judged metrics. One rubric judge, written clearly, beats twenty opaque ones.
-- Distributed or async-first execution. Sequential with optional thread concurrency and rate limiting is enough for datasets of hundreds of cases.
+- Distributed or async-first execution. Running cases one by one, or in threads with `--workers`, plus rate limiting is enough for datasets of hundreds of cases.
 
 ## Core API sketch
 
@@ -74,10 +74,11 @@ Building blocks:
 | `dataset` | Load JSONL/YAML into `Case(id, input, expected, metadata)`; reject duplicate or missing ids with the line number. |
 | `trace` | A per-case `Trace` held in a context variable (a value that follows the current call stack, so nested code finds the active trace without passing it around). `record_llm_call()` and `tool_call()` append spans. |
 | `llm` | `completion()` wraps `litellm.completion`, times it, reads token usage and asks LiteLLM for the cost, then records a span. Non-LiteLLM clients can call `record_llm_call()` directly. |
+| `cache` | One JSON file per model response in `.evalbar/cache/`, named by a hash of the request. |
 | `scorers` | Scorer factories returning `Score(name, value 0..1, passed, reason)`. A scorer returns `None` when the case has no expectation for it, so per-scorer counts are honest. |
-| `runner` | Runs the pipeline per case inside a fresh trace; captures exceptions as case errors (an error fails every scorer rather than disappearing); applies rate limiting. Returns a `RunResult`. |
+| `runner` | Runs the pipeline per case inside a fresh trace; captures exceptions as case errors (an error fails every scorer rather than disappearing); applies rate limiting; runs cases one by one or in a thread pool, once or N times. Returns a `RunResult`. |
 | `report` | Aggregates: mean score and pass rate per scorer, error count, total tokens and cost, latency p50/p95. Renders a `rich` terminal table; writes and reads the JSON run file. |
-| `cli` | `run`, `show` (M1), `diff` (M2), `html` (M3). |
+| `cli` | `run`, `show`, `diff`, `html`, `cache clear`. |
 | `html` | One self-contained page per run: summary, scores, every case with input, expected, output, scores and trace. Everything escaped, no scripts, no external assets. |
 
 The JSON run file is versioned (`"schema_version": 1`) because `diff` and CI depend on it staying readable across releases.
@@ -91,6 +92,9 @@ The JSON run file is versioned (`"schema_version": 1`) because `diff` and CI dep
 5. **Judge calls are tagged, not mixed in.** An LLM-as-judge scorer makes LLM calls during scoring. The runner re-opens the case trace with role `judge` while scorers run, so those calls are kept and reported (judge cost, judge calls) but never added to the pipeline's cost or tokens. Otherwise a stricter judge would make the system under test look more expensive.
 6. **Cost is "list price".** Cost uses LiteLLM's price table even when the account is on a free tier, so two runs are comparable in money terms. The report says when a model has no known price instead of printing 0.
 7. **No config language.** The eval is a Python file. Python already has variables, imports and functions; YAML configs end up reinventing them.
+8. **evalbar does its own retrying.** LiteLLM 1.106.2 silently sends an OpenAI request three times on a rate limit, but a Groq or Anthropic request once, and does not say so. evalbar switches that off and retries inside `completion()`, so every provider behaves the same and the reported count is true. Only the failed call is repeated, never the whole case, because a pipeline's tools may have side effects. Calls made through another SDK are not retried.
+9. **A cached run cannot look cheaper.** The report counts cached tokens and cost as saved. `evalbar diff` and its cost gate use the full price of every call, cached or not, and leave cached calls out of the latency figures.
+10. **Repeats are separate entries in the run file.** `--repeat 5` writes five ordinary case results with the same case id and a repeat number, so every failed output is there to read and older run files still load. Each repeat has its own cached answer; sharing one would make every case look stable.
 
 ## How it compares
 
