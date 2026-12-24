@@ -54,6 +54,7 @@ class CaseResult:
     trace: Trace
     scores: list[Score]
     metadata: dict[str, Any] = field(default_factory=dict)
+    repeat: int = 1  # 1 for the first time the case ran, 2 for the second, ...
 
     @property
     def retries(self) -> int:
@@ -71,6 +72,7 @@ class CaseResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "case_id": self.case_id,
+            "repeat": self.repeat,
             "input": self.input,
             "expected": self.expected,
             "metadata": self.metadata,
@@ -85,6 +87,7 @@ class CaseResult:
     def from_dict(cls, data: dict[str, Any]) -> CaseResult:
         return cls(
             case_id=data["case_id"],
+            repeat=data.get("repeat", 1),
             input=data["input"],
             expected=data["expected"],
             metadata=data.get("metadata", {}),
@@ -105,11 +108,13 @@ class RunResult:
     cases: list[CaseResult]
     metadata: dict[str, Any] = field(default_factory=dict)
     environment: dict[str, str] = field(default_factory=dict)
+    repeats: int = 1  # how many times each case ran; `cases` has one entry per repeat
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": SCHEMA_VERSION,
             "name": self.name,
+            "repeats": self.repeats,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "scorer_names": self.scorer_names,
@@ -131,6 +136,7 @@ class RunResult:
             cases=[CaseResult.from_dict(case) for case in data["cases"]],
             metadata=data.get("metadata", {}),
             environment=data.get("environment", {}),
+            repeats=data.get("repeats", 1),
         )
 
 
@@ -139,6 +145,7 @@ def run(
     *,
     limit: int | None = None,
     workers: int = 1,
+    repeat: int = 1,
     cache: ResponseCache | None = None,
     on_case: Callable[[CaseResult], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -152,27 +159,31 @@ def run(
     """
     if workers < 1:
         raise ValueError(f"workers must be 1 or more, got {workers}")
+    if repeat < 1:
+        raise ValueError(f"repeat must be 1 or more, got {repeat}")
     cases = list(evaluation.dataset)[:limit] if limit is not None else list(evaluation.dataset)
     started_at = _now()
     limiter = _RateLimiter(evaluation.min_interval_s, clock, sleep if workers == 1 else None)
 
-    def run_one(case: Case) -> CaseResult:
+    def run_one(job: tuple[Case, int]) -> CaseResult:
+        case, nth = job
         started = limiter.wait()
-        with call_settings(CallSettings(max_retries=evaluation.max_retries, sleep=sleep, cache=cache)):
-            result = _run_case(evaluation, case)
+        with call_settings(CallSettings(max_retries=evaluation.max_retries, sleep=sleep, cache=cache, repeat=nth)):
+            result = _run_case(evaluation, case, nth)
         calls = result.trace.llm_calls
         if calls and all(call.cached for call in calls):
             limiter.give_back(started)
         return result
 
+    jobs = [(case, nth) for case in cases for nth in range(1, repeat + 1)]
     report_progress = on_case or (lambda result: None)
     if workers == 1:
         results = []
-        for case in cases:
-            results.append(run_one(case))
+        for job in jobs:
+            results.append(run_one(job))
             report_progress(results[-1])
     else:
-        results = _run_in_pool(run_one, cases, workers, report_progress)
+        results = _run_in_pool(run_one, jobs, workers, report_progress)
 
     return RunResult(
         name=evaluation.name,
@@ -182,15 +193,16 @@ def run(
         cases=results,
         metadata=dict(evaluation.metadata),
         environment=_environment(),
+        repeats=repeat,
     )
 
 
-def _run_in_pool(run_one: Callable[[Case], CaseResult], cases: list[Case], workers: int,
+def _run_in_pool(run_one: Callable[[tuple[Case, int]], CaseResult], jobs: list[tuple[Case, int]], workers: int,
                  report_progress: Callable[[CaseResult], None]) -> list[CaseResult]:
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="evalbar")
     try:
         # Threads start with empty context variables; copy the caller's, as a sequential run would see them.
-        futures = [pool.submit(contextvars.copy_context().run, run_one, case) for case in cases]
+        futures = [pool.submit(contextvars.copy_context().run, run_one, job) for job in jobs]
         for future in as_completed(futures):
             report_progress(future.result())
         return [future.result() for future in futures]
@@ -233,7 +245,7 @@ class _RateLimiter:
                 self._changed.notify_all()
 
 
-def _run_case(evaluation: Eval, case: Case) -> CaseResult:
+def _run_case(evaluation: Eval, case: Case, repeat: int) -> CaseResult:
     output: Any = None
     error: str | None = None
     started = time.perf_counter()
@@ -258,6 +270,7 @@ def _run_case(evaluation: Eval, case: Case) -> CaseResult:
         trace=trace,
         scores=scores,
         metadata=case.metadata,
+        repeat=repeat,
     )
 
 

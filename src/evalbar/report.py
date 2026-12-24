@@ -33,6 +33,8 @@ class ScorerSummary:
 class Summary:
     name: str
     n_cases: int
+    repeats: int
+    case_pass_rates: dict[str, float]  # share of a case's repeats that passed every scorer
     n_errors: int
     scorers: dict[str, ScorerSummary]
     llm_calls: int
@@ -51,6 +53,11 @@ class Summary:
     latency_p95_s: float
     llm_latency_p50_s: float
     llm_latency_p95_s: float
+
+    @property
+    def flaky_cases(self) -> list[str]:
+        """Cases that passed some repeats and failed others."""
+        return [case_id for case_id, rate in self.case_pass_rates.items() if 0 < rate < 1]
 
 
 def summarize(run: RunResult) -> Summary:
@@ -71,7 +78,10 @@ def summarize(run: RunResult) -> Summary:
     llm_latencies = live_llm_latencies(run.cases)
     return Summary(
         name=run.name,
-        n_cases=len(run.cases),
+        n_cases=len(run.cases) // run.repeats,
+        repeats=run.repeats,
+        case_pass_rates={case_id: sum(not case.failed for case in repeats) / len(repeats)
+                         for case_id, repeats in by_case_id(run.cases).items()},
         n_errors=sum(case.error is not None for case in run.cases),
         scorers=scorers,
         llm_calls=len(live),
@@ -95,6 +105,14 @@ def summarize(run: RunResult) -> Summary:
     )
 
 
+def by_case_id(cases: Iterable[CaseResult]) -> dict[str, list[CaseResult]]:
+    """Group a run's entries by case: one entry each, or one per repeat."""
+    groups: dict[str, list[CaseResult]] = {}
+    for case in cases:
+        groups.setdefault(case.case_id, []).append(case)
+    return groups
+
+
 def live_llm_latencies(cases: Iterable[CaseResult]) -> list[float]:
     """Sorted time each case spent inside model calls: no rate-limit waits, no local work.
 
@@ -114,17 +132,20 @@ def report_renderable(run: RunResult, max_failures: int = 15) -> Group:
 
     header = Text()
     header.append(f"evalbar run: {run.name}", style="bold")
-    header.append(f"  {summary.n_cases} cases, {summary.n_errors} errors, started {run.started_at}")
+    header.append(f"  {case_count(summary)}, {summary.n_errors} errors, started {run.started_at}")
     parts.append(header)
     if run.metadata:
         parts.append(Text("  " + ", ".join(f"{key}={value}" for key, value in run.metadata.items()), style="dim"))
 
     scores = Table(title="Scores", title_justify="left")
-    for column in ("scorer", "cases", "passed", "pass rate", "mean"):
+    repeated = summary.repeats > 1
+    for column in ("scorer", "scored" if repeated else "cases", "passed", "pass rate", "mean"):
         scores.add_column(column, justify="left" if column == "scorer" else "right", no_wrap=True)
     for name, scorer in summary.scorers.items():
         scores.add_row(name, str(scorer.n), str(scorer.passed), f"{scorer.pass_rate:.1%}", f"{scorer.mean:.3f}")
     parts.append(scores)
+    if repeated:
+        parts += _pass_rate_parts(summary, max_failures)
 
     usage = Table(title="Usage", title_justify="left")
     usage.add_column("metric")
@@ -134,7 +155,7 @@ def report_renderable(run: RunResult, max_failures: int = 15) -> Group:
     usage.add_row("prompt tokens", f"{summary.prompt_tokens:,}")
     usage.add_row("completion tokens", f"{summary.completion_tokens:,}")
     usage.add_row("cost (list price)", format_cost(summary.cost_usd))
-    usage.add_row("cost per case", format_cost(summary.cost_per_case))
+    usage.add_row("cost per case" + (", one repeat" if repeated else ""), format_cost(summary.cost_per_case))
     if summary.judge_calls:
         usage.add_row("judge calls", str(summary.judge_calls))
         usage.add_row("judge cost (not in cost above)", format_cost(summary.judge_cost_usd))
@@ -144,7 +165,7 @@ def report_renderable(run: RunResult, max_failures: int = 15) -> Group:
     usage.add_row("case latency p50 / p95", f"{summary.latency_p50_s:.2f}s / {summary.latency_p95_s:.2f}s")
     usage.add_row("LLM latency p50 / p95", f"{summary.llm_latency_p50_s:.2f}s / {summary.llm_latency_p95_s:.2f}s")
     parts.append(usage)
-    cached_cases = [case.case_id for case in run.cases if case.cached]
+    cached_cases = [case_label(case, run.repeats) for case in run.cases if case.cached]
     if cached_cases:
         parts.append(Text(f"cached cases ({len(cached_cases)}): {format_ids(cached_cases)}", style="dim"))
     if summary.n_unpriced_cases:
@@ -152,13 +173,13 @@ def report_renderable(run: RunResult, max_failures: int = 15) -> Group:
                           style="yellow"))
 
     failures = [
-        (case.case_id, score.name, score.reason)
+        (case_label(case, run.repeats), score.name, score.reason)
         for case in run.cases
         if case.error is None
         for score in case.scores
         if not score.passed
     ]
-    errors = [(case.case_id, case.error) for case in run.cases if case.error is not None]
+    errors = [(case_label(case, run.repeats), case.error) for case in run.cases if case.error is not None]
     if failures:
         table = Table(title=f"Failures ({len(failures)})", title_justify="left")
         table.add_column("case")
@@ -177,6 +198,36 @@ def report_renderable(run: RunResult, max_failures: int = 15) -> Group:
             table.add_row(case_id, error or "")
         parts.append(table)
     return Group(*parts)
+
+
+def _pass_rate_parts(summary: Summary, max_rows: int) -> list:
+    unsteady = sorted(((rate, case_id) for case_id, rate in summary.case_pass_rates.items() if rate < 1),
+                      key=lambda item: item[0])
+    parts: list = []
+    if unsteady:
+        table = Table(title=f"Pass rate per case ({summary.repeats} repeats)", title_justify="left")
+        for column in ("case", "passed", "pass rate", ""):
+            table.add_column(column, justify="right" if "pass" in column else "left")
+        for rate, case_id in unsteady[:max_rows]:
+            table.add_row(case_id, f"{round(rate * summary.repeats)}/{summary.repeats}", f"{rate:.0%}",
+                          "flaky" if rate else "always fails")
+        parts.append(table)
+        if len(unsteady) > max_rows:
+            parts.append(Text(f"... {len(unsteady) - max_rows} more in the run file", style="dim"))
+    steady = summary.n_cases - len(unsteady)
+    parts.append(Text(f"{steady} of {summary.n_cases} cases passed every repeat"))
+    if summary.flaky_cases:
+        parts.append(Text(f"flaky cases ({len(summary.flaky_cases)}): {format_ids(summary.flaky_cases)}",
+                          style="yellow"))
+    return parts
+
+
+def case_count(summary: Summary) -> str:
+    return f"{summary.n_cases} cases" + (f" x {summary.repeats} repeats" if summary.repeats > 1 else "")
+
+
+def case_label(case: CaseResult, repeats: int) -> str:
+    return f"{case.case_id} #{case.repeat}" if repeats > 1 else case.case_id
 
 
 def render(run: RunResult, width: int | None = None, max_failures: int = 15) -> str:

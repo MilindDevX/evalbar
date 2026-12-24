@@ -23,13 +23,14 @@ class ResponseCache:
     def __init__(self, directory: str | Path = DEFAULT_DIRECTORY) -> None:
         self.directory = Path(directory)
 
-    def key(self, request: dict[str, Any], occurrence: int = 1) -> str:
-        """Hash the request. `occurrence` tells apart identical requests that must keep separate answers.
+    def key(self, request: dict[str, Any], occurrence: int = 1, repeat: int = 1) -> str:
+        """Hash the request. Identical requests keep separate answers for each `occurrence` in a case
+        and each `repeat` of the case.
 
         Raises TypeError for a request that has no stable JSON form.
         """
         asked = {name: value for name, value in request.items() if name not in _NOT_IN_KEY}
-        text = json.dumps([asked, occurrence], sort_keys=True, default=_stable_json)
+        text = json.dumps([asked, occurrence, repeat], sort_keys=True, default=_stable_json)
         return hashlib.sha256(text.encode()).hexdigest()
 
     def get(self, key: str) -> tuple[Any, float | None] | None:
