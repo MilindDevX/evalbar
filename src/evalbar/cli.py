@@ -35,6 +35,8 @@ def main(argv: list[str] | None = None) -> int:
                          help="only run the case with this id (repeatable)")
     run_cmd.add_argument("--only-failed", metavar="RUN_FILE",
                          help="only rerun the cases that failed or crashed in this run file")
+    run_cmd.add_argument("--workers", type=_positive_int, default=1, metavar="N",
+                         help="run N cases at the same time in threads (default: 1)")
     run_cmd.add_argument("--quiet", action="store_true", help="no per-case progress lines")
     run_cmd.add_argument("--env-file", default=".env",
                          help="KEY=VALUE file loaded before the eval (default: .env if present); "
@@ -74,6 +76,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return value
+
+
 def _run(args: argparse.Namespace, console: Console) -> int:
     load_env_file(args.env_file)
     evaluation = load_eval(args.target)
@@ -93,7 +102,7 @@ def _run(args: argparse.Namespace, console: Console) -> int:
         status = "ERROR" if result.error else ("fail: " + ", ".join(failed) if failed else "ok")
         print(f"[{progress['done']}/{total}] {result.case_id} {result.latency_s:.2f}s {status}", file=sys.stderr)
 
-    result = run(evaluation, limit=args.limit, on_case=on_case)
+    result = run(evaluation, limit=args.limit, workers=args.workers, on_case=on_case)
     out = args.out or f"runs/{evaluation.name}-{datetime.now():%Y%m%d-%H%M%S}.json"
     path = save_run(result, out)
     console.print(report_renderable(result))

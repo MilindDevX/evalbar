@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextvars
 import importlib.metadata
 import platform
+import threading
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -130,27 +133,35 @@ def run(
     evaluation: Eval,
     *,
     limit: int | None = None,
+    workers: int = 1,
     on_case: Callable[[CaseResult], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> RunResult:
-    """Run every case sequentially. Pipeline exceptions become case errors, never crashes."""
+    """Run every case. Pipeline exceptions become case errors, never crashes.
+
+    With workers > 1, cases run in a thread pool, so the pipeline and scorers must be
+    thread-safe. Results keep dataset order; on_case is called on this thread as cases finish.
+    """
+    if workers < 1:
+        raise ValueError(f"workers must be 1 or more, got {workers}")
     cases = list(evaluation.dataset)[:limit] if limit is not None else list(evaluation.dataset)
     started_at = _now()
-    results: list[CaseResult] = []
-    last_start: float | None = None
+    limiter = _RateLimiter(evaluation.min_interval_s, clock, sleep)
 
-    for case in cases:
-        if last_start is not None and evaluation.min_interval_s > 0:
-            wait = evaluation.min_interval_s - (clock() - last_start)
-            if wait > 0:
-                sleep(wait)
-        last_start = clock()
+    def run_one(case: Case) -> CaseResult:
+        limiter.wait()
         with call_settings(CallSettings(max_retries=evaluation.max_retries, sleep=sleep)):
-            result = _run_case(evaluation, case)
-        results.append(result)
-        if on_case is not None:
-            on_case(result)
+            return _run_case(evaluation, case)
+
+    report_progress = on_case or (lambda result: None)
+    if workers == 1:
+        results = []
+        for case in cases:
+            results.append(run_one(case))
+            report_progress(results[-1])
+    else:
+        results = _run_in_pool(run_one, cases, workers, report_progress)
 
     return RunResult(
         name=evaluation.name,
@@ -161,6 +172,39 @@ def run(
         metadata=dict(evaluation.metadata),
         environment=_environment(),
     )
+
+
+def _run_in_pool(run_one: Callable[[Case], CaseResult], cases: list[Case], workers: int,
+                 report_progress: Callable[[CaseResult], None]) -> list[CaseResult]:
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="evalbar")
+    try:
+        # Threads start with empty context variables; copy the caller's, as a sequential run would see them.
+        futures = [pool.submit(contextvars.copy_context().run, run_one, case) for case in cases]
+        for future in as_completed(futures):
+            report_progress(future.result())
+        return [future.result() for future in futures]
+    finally:
+        # After Ctrl-C, do not go on paying for cases that have not started.
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+class _RateLimiter:
+    """Keep case starts at least interval_s apart, across all workers."""
+
+    def __init__(self, interval_s: float, clock: Callable[[], float], sleep: Callable[[float], None]) -> None:
+        self._interval_s, self._clock, self._sleep = interval_s, clock, sleep
+        self._lock = threading.Lock()
+        self._last_start: float | None = None
+
+    def wait(self) -> None:
+        if self._interval_s <= 0:
+            return
+        with self._lock:  # held while sleeping, so the other workers queue behind this one
+            if self._last_start is not None:
+                remaining = self._interval_s - (self._clock() - self._last_start)
+                if remaining > 0:
+                    self._sleep(remaining)
+            self._last_start = self._clock()
 
 
 def _run_case(evaluation: Eval, case: Case) -> CaseResult:
