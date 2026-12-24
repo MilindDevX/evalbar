@@ -74,6 +74,8 @@ def render_html(run: RunResult) -> str:
         ("LLM latency p50", f"{summary.llm_latency_p50_s:.2f}s", f"p95 {summary.llm_latency_p95_s:.2f}s"),
         ("errors", str(summary.n_errors), f"of {summary.n_cases} cases"),
     ]
+    if summary.retries:
+        cards.append(("retries", str(summary.retries), "after rate limits, server errors or timeouts"))
     if summary.judge_calls:
         cards.append(("judge cost", format_cost(summary.judge_cost_usd), f"{summary.judge_calls} calls, not in cost"))
     if summary.n_unpriced_cases:

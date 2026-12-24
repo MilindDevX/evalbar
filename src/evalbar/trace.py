@@ -47,6 +47,7 @@ class ToolCall:
 class Trace:
     llm_calls: list[LLMCall] = field(default_factory=list)
     tool_calls: list[ToolCall] = field(default_factory=list)
+    retries: int = 0  # extra attempts after a rate limit, server error or timeout; judge calls included
     _token: Token | None = field(default=None, repr=False, compare=False)
 
     def __enter__(self) -> Trace:
@@ -101,6 +102,7 @@ class Trace:
         return {
             "llm_calls": [asdict(call) for call in self.llm_calls],
             "tool_calls": [asdict(call) for call in self.tool_calls],
+            "retries": self.retries,
         }
 
     @classmethod
@@ -108,6 +110,7 @@ class Trace:
         return cls(
             llm_calls=[LLMCall(**call) for call in data.get("llm_calls", [])],
             tool_calls=[ToolCall(**call) for call in data.get("tool_calls", [])],
+            retries=data.get("retries", 0),
         )
 
 
@@ -127,6 +130,12 @@ def record_llm_call(*, model: str, prompt_tokens: int, completion_tokens: int, l
     trace = _current.get()
     if trace is not None:
         trace.llm_calls.append(LLMCall(model, prompt_tokens, completion_tokens, latency_s, cost_usd, _role.get()))
+
+
+def record_retry() -> None:
+    trace = _current.get()
+    if trace is not None:
+        trace.retries += 1
 
 
 def record_tool_call(*, name: str, args: dict[str, Any], result: Any, latency_s: float,
