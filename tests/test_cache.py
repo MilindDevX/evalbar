@@ -169,6 +169,10 @@ def test_report_counts_cached_calls_as_saved_and_marks_the_cases(provider, cache
     text = render(cached)
     assert "saved by cache" in text and "cached cases (2): ann, bob" in text
     assert "saved by cache" not in render(live)
+    # No live call was timed, and "0.00s" would read as a very fast model.
+    assert saved.llm_latency_p50_s is None and spent.llm_latency_p50_s is not None
+    assert "n/a" in text and "n/a" not in render(live)
+    assert "<strong>n/a</strong>" in render_html(cached) and "n/a" not in render_html(live)
     assert "cached" in render_html(cached) and "cached" not in render_html(live)
 
 
