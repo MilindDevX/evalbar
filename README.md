@@ -72,6 +72,8 @@ evalbar run my_eval.py --limit 3                  # smoke test before spending q
 evalbar run my_eval.py --only refund-01           # one case by id; repeat the flag for more
 evalbar run my_eval.py --only-failed runs/baseline.json   # rerun just the cases that failed there
 evalbar run my_eval.py --workers 8                # 8 cases at a time (default 1)
+evalbar run my_eval.py --cache                    # reuse saved model responses; pay only for new calls
+evalbar cache clear                               # delete them
 evalbar show runs/baseline.json
 evalbar html runs/baseline.json                   # writes runs/baseline.html
 ```
@@ -85,6 +87,8 @@ A case in `cases.jsonl`:
 `--only` with an id that is not in the dataset stops before any model call and lists the closest ids. `--only-failed` picks the cases that crashed or failed at least one scorer in that run file; used together, the two flags run both sets.
 
 `--workers N` runs N cases at the same time in threads, so the pipeline and any custom scorers must be thread-safe. Results stay in dataset order, and `min_interval_s` still spaces out case starts across all workers, so a slow rate limit caps the gain. Measured on the quickstart with a simulated 2-second model call (`EVALBAR_MOCK_DELAY=2`), 4 cases, median of 3 runs of the whole command including about 3 seconds of start-up: 11.1 s with 1 worker, 4.8 s with 4.
+
+`--cache` saves each model response in `.evalbar/cache/` and reuses it when the same request comes again, so changing only a scorer costs nothing. Changing the model, the messages or a parameter such as `temperature` is a new request. The report marks cached cases and counts their tokens and cost as saved, not spent; `evalbar diff` still compares the full price, so a cached run cannot look cheaper than it is. Prompts and API keys are not written to the cache, but the model's answers are, as plain text. Streamed calls and calls made through another SDK are not cached.
 
 Model calls made through `completion()` are retried when the provider answers `429` (rate limited) or `5xx`, or times out, so a short outage does not look like a drop in quality. The wait doubles each time, with some randomness; if the provider sends `Retry-After`, that is used instead (a wait of more than 60 seconds is not worth holding a run for, so the case fails at once). Errors such as `400`, `401` and `403` are never retried. The report shows the total number of retries and the run file has the count per case.
 

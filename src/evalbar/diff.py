@@ -11,11 +11,10 @@ from rich.console import Console, Group
 from rich.table import Table
 from rich.text import Text
 
-from .report import format_cost, percentile
+from .report import format_cost, format_ids, live_llm_latencies, percentile
 from .runner import CaseResult, RunResult
 
 _EPSILON = 1e-9
-_MAX_IDS = 10
 
 
 @dataclass(frozen=True)
@@ -108,7 +107,7 @@ def check_gates(diff: RunDiff, *, fail_on_drop: float | None = None, scorers: Se
                 continue
             drop = scorer.base_rate - scorer.head_rate
             if drop > fail_on_drop + _EPSILON:
-                cases = _ids(scorer.regressions)
+                cases = format_ids(scorer.regressions)
                 failures.append(
                     f"{scorer.name} dropped {drop * 100:.1f} pts ({scorer.base_rate:.1%} -> {scorer.head_rate:.1%}),"
                     f" allowed {fail_on_drop * 100:.1f}; regressed: {cases}"
@@ -138,8 +137,8 @@ def diff_renderable(diff: RunDiff) -> Group:
     parts: list = [Text(f"evalbar diff: {diff.base_name} -> {diff.head_name}  ({diff.n_common} shared cases)",
                         style="bold")]
     if diff.added_cases or diff.removed_cases:
-        parts.append(Text(f"  only in head: {_ids(diff.added_cases)}; only in base: {_ids(diff.removed_cases)}",
-                          style="yellow"))
+        parts.append(Text(f"  only in head: {format_ids(diff.added_cases)}; "
+                          f"only in base: {format_ids(diff.removed_cases)}", style="yellow"))
 
     table = Table(title="Scores (pass rate)", title_justify="left", box=box.SIMPLE_HEAD)
     table.add_column("scorer", no_wrap=True)
@@ -153,9 +152,9 @@ def diff_renderable(diff: RunDiff) -> Group:
     parts.append(table)
     for scorer in diff.scorers:
         if scorer.regressions:
-            parts.append(Text(f"regressed {scorer.name}: {_ids(scorer.regressions)}", style="red"))
+            parts.append(Text(f"regressed {scorer.name}: {format_ids(scorer.regressions)}", style="red"))
         if scorer.fixes:
-            parts.append(Text(f"fixed {scorer.name}: {_ids(scorer.fixes)}", style="green"))
+            parts.append(Text(f"fixed {scorer.name}: {format_ids(scorer.fixes)}", style="green"))
 
     usage = Table(title="Usage per case", title_justify="left", box=box.SIMPLE_HEAD)
     for column in ("metric", "base", "head", "change"):
@@ -164,9 +163,9 @@ def diff_renderable(diff: RunDiff) -> Group:
         usage.add_row(*row)
     parts.append(usage)
     if diff.new_errors:
-        parts.append(Text(f"new errors: {_ids(diff.new_errors)}", style="red"))
+        parts.append(Text(f"new errors: {format_ids(diff.new_errors)}", style="red"))
     if diff.fixed_errors:
-        parts.append(Text(f"fixed errors: {_ids(diff.fixed_errors)}", style="green"))
+        parts.append(Text(f"fixed errors: {format_ids(diff.fixed_errors)}", style="green"))
     return Group(*parts)
 
 
@@ -181,15 +180,15 @@ def render_markdown(diff: RunDiff, failures: Sequence[str] = ()) -> str:
     lines = [f"### evalbar diff: {diff.base_name} -> {diff.head_name}", "",
              f"{diff.n_common} shared cases."]
     if diff.added_cases or diff.removed_cases:
-        lines.append(f"Only in head: {_ids(diff.added_cases)}. Only in base: {_ids(diff.removed_cases)}.")
+        lines.append(f"Only in head: {format_ids(diff.added_cases)}. Only in base: {format_ids(diff.removed_cases)}.")
     lines += ["", "| scorer | cases | base | head | change | regressed | fixed |", "|---|---|---|---|---|---|---|"]
     for scorer in diff.scorers:
         lines.append(f"| {scorer.name} | {scorer.n} | {scorer.base_rate:.1%} | {scorer.head_rate:.1%} | "
-                     f"{scorer.delta * 100:+.1f} pts | {_ids(scorer.regressions)} | {_ids(scorer.fixes)} |")
+                     f"{scorer.delta * 100:+.1f} pts | {format_ids(scorer.regressions)} | {format_ids(scorer.fixes)} |")
     lines += ["", "| per case | base | head | change |", "|---|---|---|---|"]
     lines += [f"| {' | '.join(row)} |" for row in _usage_rows(diff)]
     if diff.new_errors:
-        lines += ["", f"New errors: {_ids(diff.new_errors)}"]
+        lines += ["", f"New errors: {format_ids(diff.new_errors)}"]
     lines.append("")
     if failures:
         lines.append("**Gate failed**")
@@ -237,7 +236,7 @@ def _tokens_per_case(cases: list[CaseResult]) -> float:
 
 
 def _llm_p50(cases: list[CaseResult]) -> float:
-    return percentile(sorted(case.trace.llm_latency_s for case in cases if case.trace.pipeline_calls), 0.5)
+    return percentile(live_llm_latencies(cases), 0.5)
 
 
 def _usage_rows(diff: RunDiff) -> list[tuple[str, str, str, str]]:
@@ -245,21 +244,18 @@ def _usage_rows(diff: RunDiff) -> list[tuple[str, str, str, str]]:
         return "unknown" if value is None else format_cost(value)
 
     def relative(before: float, after: float, floor: float = 0.0) -> str:
-        return f"{after / before - 1:+.0%}" if before > floor else ""
+        return f"{after / before - 1:+.0%}" if before > floor and after else ""
+
+    def seconds(value: float) -> str:
+        return f"{value:.2f}s" if value else "n/a"  # no live model call to time, e.g. a fully cached run
 
     cost_change = "" if diff.cost_change is None else f"{diff.cost_change:+.0%}"
     return [
         ("cost (list price)", cost(diff.base_cost_per_case), cost(diff.head_cost_per_case), cost_change),
         ("tokens", f"{diff.base_tokens_per_case:,.0f}", f"{diff.head_tokens_per_case:,.0f}",
          relative(diff.base_tokens_per_case, diff.head_tokens_per_case)),
-        ("LLM latency p50", f"{diff.base_llm_latency_p50_s:.2f}s", f"{diff.head_llm_latency_p50_s:.2f}s",
+        ("LLM latency p50", seconds(diff.base_llm_latency_p50_s), seconds(diff.head_llm_latency_p50_s),
          # Sub-50 ms latencies are mocks or caches; a percentage of them is noise.
          relative(diff.base_llm_latency_p50_s, diff.head_llm_latency_p50_s, floor=0.05)),
     ]
 
-
-def _ids(case_ids: Sequence[str]) -> str:
-    if not case_ids:
-        return "-"
-    shown = ", ".join(case_ids[:_MAX_IDS])
-    return shown if len(case_ids) <= _MAX_IDS else f"{shown} (+{len(case_ids) - _MAX_IDS} more)"

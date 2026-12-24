@@ -1,4 +1,4 @@
-"""Command line: `evalbar run`, `show`, `diff` and `html`."""
+"""Command line: `evalbar run`, `show`, `diff`, `html` and `cache`."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 
 from rich.console import Console
 
+from .cache import ResponseCache
 from .diff import check_gates, diff_renderable, diff_runs, render_markdown
 from .html import render_html
 from .report import load_run, report_renderable, save_run
@@ -37,6 +38,8 @@ def main(argv: list[str] | None = None) -> int:
                          help="only rerun the cases that failed or crashed in this run file")
     run_cmd.add_argument("--workers", type=_positive_int, default=1, metavar="N",
                          help="run N cases at the same time in threads (default: 1)")
+    run_cmd.add_argument("--cache", action="store_true",
+                         help="reuse model responses saved in .evalbar/cache/ and save new ones")
     run_cmd.add_argument("--quiet", action="store_true", help="no per-case progress lines")
     run_cmd.add_argument("--env-file", default=".env",
                          help="KEY=VALUE file loaded before the eval (default: .env if present); "
@@ -61,6 +64,9 @@ def main(argv: list[str] | None = None) -> int:
     diff_cmd.add_argument("--format", choices=["text", "markdown"], default="text",
                           help="markdown suits $GITHUB_STEP_SUMMARY and PR comments")
 
+    cache_cmd = commands.add_parser("cache", help="manage the responses saved by run --cache")
+    cache_cmd.add_argument("action", choices=["clear"], help="clear: delete every cached response")
+
     args = parser.parse_args(argv)
     console = Console()
     try:
@@ -70,6 +76,8 @@ def main(argv: list[str] | None = None) -> int:
             return _diff(args, console)
         if args.command == "html":
             return _html(args, console)
+        if args.command == "cache":
+            return _clear_cache(console)
         return _show(args, console)
     except UsageError as exc:
         print(f"evalbar: {exc}", file=sys.stderr)
@@ -102,7 +110,8 @@ def _run(args: argparse.Namespace, console: Console) -> int:
         status = "ERROR" if result.error else ("fail: " + ", ".join(failed) if failed else "ok")
         print(f"[{progress['done']}/{total}] {result.case_id} {result.latency_s:.2f}s {status}", file=sys.stderr)
 
-    result = run(evaluation, limit=args.limit, workers=args.workers, on_case=on_case)
+    result = run(evaluation, limit=args.limit, workers=args.workers,
+                 cache=ResponseCache() if args.cache else None, on_case=on_case)
     out = args.out or f"runs/{evaluation.name}-{datetime.now():%Y%m%d-%H%M%S}.json"
     path = save_run(result, out)
     console.print(report_renderable(result))
@@ -140,6 +149,13 @@ def _load_run_file(run_file: str) -> RunResult:
     if not path.is_file():
         raise UsageError(f"run file not found: {path}")
     return load_run(path)
+
+
+def _clear_cache(console: Console) -> int:
+    cache = ResponseCache()
+    removed = cache.clear()
+    console.print(f"removed {removed} cached response{'' if removed == 1 else 's'} from {cache.directory}")
+    return 0
 
 
 def _show(args: argparse.Namespace, console: Console) -> int:
