@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import importlib.util
 import os
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -14,7 +16,7 @@ from rich.console import Console
 from .diff import check_gates, diff_renderable, diff_runs, render_markdown
 from .html import render_html
 from .report import load_run, report_renderable, save_run
-from .runner import CaseResult, Eval, run
+from .runner import CaseResult, Eval, RunResult, run
 
 
 class UsageError(Exception):
@@ -29,6 +31,10 @@ def main(argv: list[str] | None = None) -> int:
     run_cmd.add_argument("target", help="path/to/eval.py or path/to/eval.py:eval_variable")
     run_cmd.add_argument("--out", help="run file to write (default: runs/<name>-<timestamp>.json)")
     run_cmd.add_argument("--limit", type=int, help="only run the first N cases (smoke test)")
+    run_cmd.add_argument("--only", action="append", metavar="ID",
+                         help="only run the case with this id (repeatable)")
+    run_cmd.add_argument("--only-failed", metavar="RUN_FILE",
+                         help="only rerun the cases that failed or crashed in this run file")
     run_cmd.add_argument("--quiet", action="store_true", help="no per-case progress lines")
     run_cmd.add_argument("--env-file", default=".env",
                          help="KEY=VALUE file loaded before the eval (default: .env if present); "
@@ -71,6 +77,11 @@ def main(argv: list[str] | None = None) -> int:
 def _run(args: argparse.Namespace, console: Console) -> int:
     load_env_file(args.env_file)
     evaluation = load_eval(args.target)
+    if args.only or args.only_failed:
+        evaluation = _select_cases(evaluation, args.only or [], args.only_failed)
+        if not evaluation.dataset:
+            console.print(f"no failed cases in {args.only_failed}; nothing to run")
+            return 0
     total = min(len(evaluation.dataset), args.limit) if args.limit is not None else len(evaluation.dataset)
     progress = {"done": 0}
 
@@ -90,33 +101,54 @@ def _run(args: argparse.Namespace, console: Console) -> int:
     return 0
 
 
-def _show(args: argparse.Namespace, console: Console) -> int:
-    path = Path(args.run_file)
+def _select_cases(evaluation: Eval, only: list[str], only_failed: str | None) -> Eval:
+    """Keep the cases named by --only plus those that failed in the --only-failed run, in dataset order."""
+    ids = [case.id for case in evaluation.dataset]
+    unknown = [case_id for case_id in dict.fromkeys(only) if case_id not in ids]
+    if unknown:
+        raise UsageError("; ".join(_unknown_id(case_id, ids) for case_id in unknown))
+
+    selected = set(only)
+    if only_failed:
+        failed = [case.case_id for case in _load_run_file(only_failed).cases if case.failed]
+        gone = [case_id for case_id in failed if case_id not in ids]
+        if gone and len(gone) == len(failed):
+            raise UsageError(f"none of the failed cases in {only_failed} are in this dataset; wrong run file?")
+        if gone:
+            print(f"evalbar: skipping failed cases no longer in the dataset: {', '.join(gone)}", file=sys.stderr)
+        selected.update(failed)
+    return replace(evaluation, dataset=[case for case in evaluation.dataset if case.id in selected])
+
+
+def _unknown_id(case_id: str, ids: list[str]) -> str:
+    close = difflib.get_close_matches(case_id, ids, n=3)
+    hint = f"closest: {', '.join(close)}" if close else f"no similar id among {len(ids)} cases"
+    return f"unknown case id '{case_id}' ({hint})"
+
+
+def _load_run_file(run_file: str) -> RunResult:
+    path = Path(run_file)
     if not path.is_file():
         raise UsageError(f"run file not found: {path}")
-    console.print(report_renderable(load_run(path)))
+    return load_run(path)
+
+
+def _show(args: argparse.Namespace, console: Console) -> int:
+    console.print(report_renderable(_load_run_file(args.run_file)))
     return 0
 
 
 def _html(args: argparse.Namespace, console: Console) -> int:
-    path = Path(args.run_file)
-    if not path.is_file():
-        raise UsageError(f"run file not found: {path}")
-    out = Path(args.out) if args.out else path.with_suffix(".html")
+    run_result = _load_run_file(args.run_file)
+    out = Path(args.out) if args.out else Path(args.run_file).with_suffix(".html")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render_html(load_run(path)), encoding="utf-8")
+    out.write_text(render_html(run_result), encoding="utf-8")
     console.print(f"wrote {out}")
     return 0
 
 
 def _diff(args: argparse.Namespace, console: Console) -> int:
-    runs = []
-    for run_file in (args.base, args.head):
-        path = Path(run_file)
-        if not path.is_file():
-            raise UsageError(f"run file not found: {path}")
-        runs.append(load_run(path))
-    diff = diff_runs(*runs)
+    diff = diff_runs(_load_run_file(args.base), _load_run_file(args.head))
     try:
         failures = check_gates(diff, fail_on_drop=args.fail_on_drop, scorers=args.scorer,
                                max_cost_increase=args.max_cost_increase)

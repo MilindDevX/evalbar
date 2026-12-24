@@ -68,6 +68,8 @@ my_eval = Eval(
 ```bash
 evalbar run my_eval.py --out runs/baseline.json   # add :name when the file defines several Evals
 evalbar run my_eval.py --limit 3                  # smoke test before spending quota
+evalbar run my_eval.py --only refund-01           # one case by id; repeat the flag for more
+evalbar run my_eval.py --only-failed runs/baseline.json   # rerun just the cases that failed there
 evalbar show runs/baseline.json
 evalbar html runs/baseline.json                   # writes runs/baseline.html
 ```
@@ -77,6 +79,8 @@ A case in `cases.jsonl`:
 ```json
 {"id": "refund-01", "input": {"question": "How do I get a refund?"}, "expected": {"label": "billing"}, "metadata": {"split": "dev"}}
 ```
+
+`--only` with an id that is not in the dataset stops before any model call and lists the closest ids. `--only-failed` picks the cases that crashed or failed at least one scorer in that run file; used together, the two flags run both sets.
 
 A scorer is any `(output, case) -> Score | None` function. Built-ins return `None` when the case has no expectation for them (for example `contains("secondary_themes")` on a case without `expected.secondary_themes`), so every scorer is averaged only over the cases it applies to.
 

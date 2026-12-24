@@ -134,3 +134,85 @@ def test_diff_unknown_scorer_is_a_usage_error(tmp_path, capsys):
     base, head = _two_runs(tmp_path)
 
     assert main(["diff", base, head, "--fail-on-drop", "0", "--scorer", "nope"]) == 2
+
+
+SELECTION_EVAL = textwrap.dedent(
+    """
+    from evalbar import Eval, Case
+    from evalbar.scorers import exact
+
+    def pipeline(text):
+        if text == "boom":
+            raise RuntimeError("provider exploded")
+        return text.upper()
+
+    DATA = [
+        Case(id="refund-01", input="x", expected={"output": "X"}),
+        Case(id="refund-02", input="y", expected={"output": "wrong"}),
+        Case(id="login-01", input="boom", expected={"output": "BOOM"}),
+        Case(id="login-02", input="z", expected={"output": "Z"}),
+    ]
+
+    demo = Eval(name="demo", pipeline=pipeline, dataset=DATA, scorers=[exact()])
+    """
+)
+
+
+def _selected_ids(tmp_path, *flags, source=SELECTION_EVAL):
+    out = tmp_path / "selected.json"
+    out.unlink(missing_ok=True)
+    code = main(["run", str(write_eval(tmp_path, source)), "--out", str(out), *flags])
+    return code, [case["case_id"] for case in json.loads(out.read_text())["cases"]] if out.exists() else None
+
+
+def test_only_runs_the_named_cases_in_dataset_order(tmp_path, capsys):
+    code, ids = _selected_ids(tmp_path, "--only", "login-02", "--only", "refund-01")
+
+    assert code == 0
+    assert ids == ["refund-01", "login-02"]
+    assert "[2/2] login-02" in capsys.readouterr().err
+
+
+def test_only_with_an_unknown_id_names_the_closest_matches_and_runs_nothing(tmp_path, capsys):
+    code, ids = _selected_ids(tmp_path, "--only", "refund-01", "--only", "refund-1", "--only", "qqq")
+
+    assert code == 2 and ids is None
+    err = capsys.readouterr().err
+    assert "unknown case id 'refund-1' (closest: refund-01, refund-02)" in err
+    assert "unknown case id 'qqq' (no similar id among 4 cases)" in err
+
+
+def test_only_failed_reruns_wrong_and_crashed_cases_of_a_saved_run(tmp_path):
+    previous = tmp_path / "previous.json"
+    main(["run", str(write_eval(tmp_path, SELECTION_EVAL)), "--out", str(previous), "--quiet"])
+
+    assert _selected_ids(tmp_path, "--only-failed", str(previous)) == (0, ["refund-02", "login-01"])
+    # Both flags together select the union.
+    assert _selected_ids(tmp_path, "--only-failed", str(previous), "--only", "refund-01") == (
+        0, ["refund-01", "refund-02", "login-01"])
+
+
+def test_only_failed_with_nothing_failed_runs_nothing(tmp_path, capsys):
+    previous = tmp_path / "previous.json"
+    main(["run", str(write_eval(tmp_path, SELECTION_EVAL)), "--out", str(previous), "--only", "refund-01"])
+
+    assert _selected_ids(tmp_path, "--only-failed", str(previous)) == (0, None)
+    assert "no failed cases" in capsys.readouterr().out
+
+
+def test_only_failed_skips_cases_removed_from_the_dataset_and_says_so(tmp_path, capsys):
+    previous = tmp_path / "previous.json"
+    main(["run", str(write_eval(tmp_path, SELECTION_EVAL)), "--out", str(previous), "--quiet"])
+    without_login_01 = SELECTION_EVAL.replace('Case(id="login-01", input="boom", expected={"output": "BOOM"}),', "")
+
+    assert _selected_ids(tmp_path, "--only-failed", str(previous), source=without_login_01) == (0, ["refund-02"])
+    assert "no longer in the dataset: login-01" in capsys.readouterr().err
+
+    renamed = SELECTION_EVAL.replace("refund-02", "r2").replace("login-01", "l1")
+    assert _selected_ids(tmp_path, "--only-failed", str(previous), source=renamed) == (2, None)
+    assert "none of the failed cases" in capsys.readouterr().err
+
+
+def test_only_failed_with_a_missing_run_file_is_a_usage_error(tmp_path, capsys):
+    assert _selected_ids(tmp_path, "--only-failed", str(tmp_path / "nope.json")) == (2, None)
+    assert "run file not found" in capsys.readouterr().err

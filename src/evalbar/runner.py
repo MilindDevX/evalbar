@@ -47,6 +47,11 @@ class CaseResult:
     scores: list[Score]
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def failed(self) -> bool:
+        """The pipeline crashed, or at least one scorer did not pass."""
+        return self.error is not None or any(not score.passed for score in self.scores)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "case_id": self.case_id,
